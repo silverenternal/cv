@@ -40,6 +40,8 @@ $right = Join-Path .\stereo-calib\runs\board\right $left.Name
 
 已有左右图时可跳过采集，直接指定 `-Left`、`-Right` 和该相机的 `-Calib` JSON。图片分辨率必须与标定一致。使用自己的标定数据集时，`calibrate -Data 路径 -Results 路径` 与 `cloud -Results 路径` 可以读写其他目录。若相机索引 0 是笔记本内置相机，可尝试 `-Camera 1`；采集需要相机支持 2560 × 720 左右拼接 MJPEG，并在 Windows 隐私设置中允许桌面应用访问相机。
 
+**验证范围。** GitHub 的 Windows x64 运行器已从空环境完成依赖安装和 LAS2-S 权重下载，并用合成双目图跑通标定、PLY 导出、CPU 离线推理和归档测量复核。USB 相机的 DirectShow 采集和 NVIDIA CUDA 推理仍需对应硬件验证。[Windows 验证记录](https://github.com/silverenternal/cv/actions/runs/46423591909)
+
 ## Linux 环境
 
 安装 Git、Bash、Python 3.12 和 uv。以下四节中的 Bash 命令从仓库根目录执行，括号内的 `cd` 仅影响该命令组。Windows 用户使用上表的 PowerShell 入口，各环节的数据格式、输出和测量原理相同。[上游版本清单](upstreams.tsv) · [本地补丁](patches/)
