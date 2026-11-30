@@ -1,0 +1,78 @@
+diff --git a/stereo_calib/calibration/camera_calibrate.py b/stereo_calib/calibration/camera_calibrate.py
+index d9a9a8a..8a9dbb1 100644
+--- a/stereo_calib/calibration/camera_calibrate.py
++++ b/stereo_calib/calibration/camera_calibrate.py
+@@ -97,7 +97,22 @@ class StereoCalibration:
+         Returns:
+             np.ndarray: Initial camera matrix.
+         """
+-        fx, fy = 570.0, 570.0
++        # 默认使用历史标定值做初始估计 (~1680px 焦距 + 图像中心),
++        # 避免从 570 这种远偏差的初值收敛到 degeneracy
++        fx, fy = 1680.0, 1680.0
++
++        # 如果 calib_output/stereo.yaml 存在,直接用它的 K 作为初始值
++        try:
++            from stereo_calib.utils.load_calibration import load_stereo_calibration
++            yaml_path = Path(__file__).resolve().parents[2] / "calib_output" / "stereo.yaml"
++            if yaml_path.exists():
++                prior = load_stereo_calibration(yaml_path)
++                fx = prior.left_K[0, 0]
++                fy = prior.left_K[1, 1]
++                logger.info(f"Using prior K from {yaml_path}: fx={fx:.1f}, fy={fy:.1f}")
++        except Exception as e:
++            logger.warning(f"Could not load prior K: {e}, using default fx=fy=1680")
++
+         height, width = self.frame_size
+         cx, cy = width / 2.0, height / 2.0
+ 
+@@ -218,6 +233,9 @@ class StereoCalibration:
+         flags = 0
+         flags |= cv2.CALIB_USE_INTRINSIC_GUESS
+         flags |= cv2.CALIB_RATIONAL_MODEL
++        # 锁焦距纵横比 + 主点初始位置,避免从粗初值漂到 degeneracy
++        flags |= cv2.CALIB_FIX_ASPECT_RATIO
++        flags |= cv2.CALIB_FIX_PRINCIPAL_POINT
+ 
+         retval, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.aruco.calibrateCameraCharuco(
+             charucoCorners=charuco_points,
+diff --git a/stereo_calib/charuco/charuco_board.py b/stereo_calib/charuco/charuco_board.py
+index 94b145b..a507edd 100644
+--- a/stereo_calib/charuco/charuco_board.py
++++ b/stereo_calib/charuco/charuco_board.py
+@@ -51,7 +51,7 @@ class CharucoBoard:
+                                             charuco_data.square_length,
+                                             charuco_data.marker_length,
+                                             self.aruco_dict)
+-        self.board.setLegacyPattern(True)
++        self.board.setLegacyPattern(False)
+ 
+     def generate_board_image(self):
+         """
+diff --git a/stereo_calib/charuco/constants.py b/stereo_calib/charuco/constants.py
+index 92f2bf7..2f51dd6 100644
+--- a/stereo_calib/charuco/constants.py
++++ b/stereo_calib/charuco/constants.py
+@@ -5,15 +5,16 @@ from typing import Tuple
+ ARUCO_DICT: int = cv2.aruco.DICT_4X4_250
+ 
+ # Number of squares in the vertical and horizontal directions on the calibration board
+-SQUARES_VERTICALLY: int = 16
+-SQUARES_HORIZONTALLY: int = 31
++# 这是当前 dataset/left+right 用着的那块板子 (11 列 × 8 行)
++SQUARES_VERTICALLY: int = 8
++SQUARES_HORIZONTALLY: int = 11
+ 
+ # Length of each square on the calibration board and length of the markers (in metres)
+-SQUARE_LENGTH: float = 0.04933
+-MARKER_LENGTH: float = 0.03846
++SQUARE_LENGTH: float = 0.0250
++MARKER_LENGTH: float = 0.0185
+ 
+ # Size of the calibration board image
+ BOARD_IMAGE_SIZE: Tuple[int, int] = (2100, 1100)
+ 
+ # Size of the margin in pixels
+-MARGIN_PX: int = 0
++MARGIN_PX: int = 0
+\ No newline at end of file

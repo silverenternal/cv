@@ -1,0 +1,20 @@
+# Local checkouts reconstructed by prepare.sh
+/FoundationStereo/
+/LiteAnyStereo/
+/MADPose/
+/stereo-calib/
+/deps_build/*
+!/deps_build/build_opencv.sh
+!/deps_build/build_madpose.sh
+/deps_local/
+
+# Local installations, captures and course documents
+.venv*/
+madpose_venv/
+__pycache__/
+*.py[cod]
+*.docx
+*.ses
+.workbuddy-ai/
+.env
+.env.*

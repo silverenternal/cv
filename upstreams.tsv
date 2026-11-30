@@ -1,0 +1,5 @@
+stereo-calib	https://github.com/shubhamwagh/stereo-calib.git	27460e4f88712a58e88e00a59cc131e5acf1e2a1
+LiteAnyStereo	https://github.com/TomTomTommi/LiteAnyStereo.git	8c97bd4c4da3712c2ac60003a23201dfdb5935f4
+FoundationStereo	https://github.com/NVlabs/FoundationStereo.git	6e8806816b533e4d13ddbb95ffa907b797060a62
+MADPose	https://github.com/MarkYu98/madpose.git	c17e179dd4f2794ea7d6942f402f12e15504ead7
+deps_build/ceres-solver	https://github.com/ceres-solver/ceres-solver.git	85331393dc0dff09f6fb9903ab0c4bfa3e134b01

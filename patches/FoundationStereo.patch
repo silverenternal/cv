@@ -1,0 +1,45 @@
+diff --git a/depth_anything/dpt.py b/depth_anything/dpt.py
+index 442a04a..1d09278 100644
+--- a/depth_anything/dpt.py
++++ b/depth_anything/dpt.py
+@@ -150,11 +150,13 @@ class DPT_DINOv2(nn.Module):
+ 
+         assert encoder in ['vits', 'vitb', 'vitl']
+ 
+-        # in case the Internet connection is not stable, please load the DINOv2 locally
+-        # if localhub:
+-        #     self.pretrained = torch.hub.load('torchhub/facebookresearch_dinov2_main', 'dinov2_{:}14'.format(encoder), source='local', pretrained=False)
+-        # else:
+-        self.pretrained = torch.hub.load('facebookresearch/dinov2', 'dinov2_{:}14'.format(encoder), pretrained=pretrained_dino)
++        # Use the bundled dinov2 repo as a local source — avoids the github clone
++        # path that errors on some torch.hub versions with KeyError 'Authorization'.
++        _dinov2_root = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'dinov2')
++        self.pretrained = torch.hub.load(
++            _dinov2_root, 'dinov2_{:}14'.format(encoder),
++            source='local', pretrained=False, trust_repo=True,
++        )
+ 
+ 
+         dim = self.pretrained.blocks[0].attn.qkv.in_features
+diff --git a/scripts/run_demo.py b/scripts/run_demo.py
+index 119bbd7..356493e 100644
+--- a/scripts/run_demo.py
++++ b/scripts/run_demo.py
+@@ -9,7 +9,7 @@
+ 
+ import os,sys
+ import argparse
+-import imageio
++import imageio.v2 as imageio   # v3 import path emits a DeprecationWarning otherwise
+ import torch
+ import logging
+ import cv2
+@@ -59,7 +59,7 @@ if __name__=="__main__":
+ 
+   model = FoundationStereo(args)
+ 
+-  ckpt = torch.load(ckpt_dir)
++  ckpt = torch.load(ckpt_dir, weights_only=False)
+   logging.info(f"ckpt global_step:{ckpt['global_step']}, epoch:{ckpt['epoch']}")
+   model.load_state_dict(ckpt['model'])
+ 

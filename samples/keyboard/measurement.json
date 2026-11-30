@@ -1,0 +1,142 @@
+{
+  "capture_pairs": 9,
+  "calibration": "results/calibration_results.json",
+  "method": "Subpixel image gradient along the straight front rim segments, intentionally excluding rounded corners and the raised strip behind the top rim; fixed existing calibration; geometric least squares fit of one common 3D rectangle to both eye outlines.",
+  "measured_on_median_image": {
+    "length_mm": 264.7719600569221,
+    "width_mm": 109.82986414884614,
+    "width_if_length_is_280_mm": 116.14659632034152,
+    "per_eye_width_if_length_is_280_mm": [
+      117.01753040685311,
+      115.72698634082889
+    ],
+    "edge_fit_rms_undistorted_px": 3.2526360884732974
+  },
+  "per_frame_min_max": {
+    "length_mm": [
+      264.78665997688415,
+      265.03175788978683
+    ],
+    "width_mm": [
+      109.81691761817532,
+      110.12259909692914
+    ],
+    "width_if_length_is_280_mm": [
+      116.1264579407945,
+      116.40717391975723
+    ],
+    "edge_fit_rms_undistorted_px": [
+      3.2301394489217703,
+      3.344742796489867
+    ]
+  },
+  "feature_alignment_check": {
+    "matches": 27,
+    "homography_inliers": 20,
+    "median_abs_vertical_mismatch_rectified_px": 2.919743563121301,
+    "p90_abs_vertical_mismatch_rectified_px": 4.154813648233971,
+    "rectified_alpha": 1.0,
+    "rectified_focal_px": 832.9431215374462
+  },
+  "per_frame": [
+    {
+      "frame": "00_sbs.png",
+      "length_mm": 265.0151047673324,
+      "width_mm": 109.92549389270454,
+      "width_if_length_is_280_mm": 116.14107172109883,
+      "per_eye_width_if_length_is_280_mm": [
+        117.07283521331863,
+        115.86357637177005
+      ],
+      "edge_fit_rms_undistorted_px": 3.2301394489217703
+    },
+    {
+      "frame": "01_sbs.png",
+      "length_mm": 264.9567434254783,
+      "width_mm": 109.97224144954009,
+      "width_if_length_is_280_mm": 116.21605552580263,
+      "per_eye_width_if_length_is_280_mm": [
+        117.19448645703127,
+        115.84337557202596
+      ],
+      "edge_fit_rms_undistorted_px": 3.3418171726889305
+    },
+    {
+      "frame": "02_sbs.png",
+      "length_mm": 264.8218390526667,
+      "width_mm": 109.96946465087844,
+      "width_if_length_is_280_mm": 116.27232184624428,
+      "per_eye_width_if_length_is_280_mm": [
+        117.32072436566416,
+        115.77505415374145
+      ],
+      "edge_fit_rms_undistorted_px": 3.344742796489867
+    },
+    {
+      "frame": "03_sbs.png",
+      "length_mm": 265.03175788978683,
+      "width_mm": 109.96981615726682,
+      "width_if_length_is_280_mm": 116.18059952211213,
+      "per_eye_width_if_length_is_280_mm": [
+        117.12864112619818,
+        115.82582020509935
+      ],
+      "edge_fit_rms_undistorted_px": 3.2726949119366155
+    },
+    {
+      "frame": "04_sbs.png",
+      "length_mm": 264.94385118253115,
+      "width_mm": 110.01179445790702,
+      "width_if_length_is_280_mm": 116.26351134675797,
+      "per_eye_width_if_length_is_280_mm": [
+        117.04557273392342,
+        115.7995728694705
+      ],
+      "edge_fit_rms_undistorted_px": 3.2519463088243374
+    },
+    {
+      "frame": "05_sbs.png",
+      "length_mm": 264.78665997688415,
+      "width_mm": 109.81691761817532,
+      "width_if_length_is_280_mm": 116.1264579407945,
+      "per_eye_width_if_length_is_280_mm": [
+        117.11790563024978,
+        115.7976997245911
+      ],
+      "edge_fit_rms_undistorted_px": 3.32389443076611
+    },
+    {
+      "frame": "06_sbs.png",
+      "length_mm": 264.97512031915176,
+      "width_mm": 110.03747428754184,
+      "width_if_length_is_280_mm": 116.27692729567111,
+      "per_eye_width_if_length_is_280_mm": [
+        117.37261138475579,
+        115.75270364272077
+      ],
+      "edge_fit_rms_undistorted_px": 3.2846718417669147
+    },
+    {
+      "frame": "07_sbs.png",
+      "length_mm": 264.88339772250754,
+      "width_mm": 110.12259909692914,
+      "width_if_length_is_280_mm": 116.40717391975723,
+      "per_eye_width_if_length_is_280_mm": [
+        117.3769654771344,
+        115.7712129674316
+      ],
+      "edge_fit_rms_undistorted_px": 3.2867928580201564
+    },
+    {
+      "frame": "08_sbs.png",
+      "length_mm": 264.8973242868089,
+      "width_mm": 109.94468304420832,
+      "width_if_length_is_280_mm": 116.21299435643755,
+      "per_eye_width_if_length_is_280_mm": [
+        117.26338103506265,
+        115.86159011435603
+      ],
+      "edge_fit_rms_undistorted_px": 3.302875440177353
+    }
+  ]
+}

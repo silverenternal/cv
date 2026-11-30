@@ -1,0 +1,63 @@
+diff --git a/core/liteanystereov2.py b/core/liteanystereov2.py
+index 23f11a0..9196b8b 100644
+--- a/core/liteanystereov2.py
++++ b/core/liteanystereov2.py
+@@ -91,9 +91,13 @@ class LiteAnyStereoV2(nn.Module):
+             persistent=False,
+         )
+ 
++        aggregation_config = _aggregation_config(self.model_size)
++        # LAS2-S/M/L checkpoints have an aggregation stack trained with 48
++        # disparity planes; this fixes their supported inference range.
++        self.cost_volume_bins = aggregation_config["in_channels"]
+         self.cost_agg = Aggregation(
+             backbone_channels=self.fnet_channels,
+-            **_aggregation_config(self.model_size),
++            **aggregation_config,
+         )
+         self.aggregation_name = "fasternet"
+ 
+@@ -145,14 +149,39 @@ class LiteAnyStereoV2(nn.Module):
+         """Normalize RGB images in 0-255 range using ImageNet statistics."""
+         return ((img / 255.0 - self.image_mean) / self.image_std).contiguous()
+ 
+-    def forward(self, left, right, max_disp=192, test_mode=False, kd_mode=False, jetson_mode=False):
++    def forward(
++        self,
++        left,
++        right,
++        max_disp=192,
++        test_mode=False,
++        kd_mode=False,
++        jetson_mode=False,
++        batch_features=False,
++    ):
+         del jetson_mode
+         left = self.normalize_image(left)
+         right = self.normalize_image(right)
+ 
+-        features_left = self.fnet(left)
+-        features_right = self.fnet(right)
+-        cost_volume = build_correlation_volume(features_left[0], features_right[0], max_disp // 4)
++        if batch_features:
++            # In eval mode, one 2-image backbone call reduces launch overhead
++            # and gives ROCm better occupancy than two batch-1 calls.
++            features = self.fnet(torch.cat((left, right), dim=0))
++            batch_size = left.shape[0]
++            features_left = [feature[:batch_size] for feature in features]
++            features_right = [feature[batch_size:] for feature in features]
++        else:
++            features_left = self.fnet(left)
++            features_right = self.fnet(right)
++        if max_disp <= 0 or max_disp % 4:
++            raise ValueError(f"max_disp must be a positive multiple of 4; got {max_disp}")
++        disp_bins = max_disp // 4
++        if disp_bins != self.cost_volume_bins:
++            raise ValueError(
++                f"LAS2-{self.model_size.upper()} checkpoint requires max_disp="
++                f"{self.cost_volume_bins * 4}; got {max_disp}"
++            )
++        cost_volume = build_correlation_volume(features_left[0], features_right[0], disp_bins)
+         cv = self.cost_agg(cost_volume, features_left)
+ 
+         prob = F.softmax(cv, dim=1)

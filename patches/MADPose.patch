@@ -1,0 +1,13 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f75c618..d9339f3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -17,7 +17,7 @@ add_compile_options(-O3 -ffast-math -fno-associative-math -DNDEBUG)
+ option(FETCH_POSELIB "Whether to use PoseLib with FetchContent or with self-installed software" ON)
+ 
+ # Dependencies
+-find_package(Eigen3 3.4 REQUIRED)
++find_package(Eigen3 REQUIRED)
+ find_package(Ceres 2.0.0 REQUIRED)
+ find_package(OpenCV REQUIRED)
+ 
