@@ -14,6 +14,7 @@ madpose_venv/
 __pycache__/
 *.py[cod]
 *.docx
+!/docs/*-实验报告.docx
 *.ses
 .workbuddy-ai/
 .env
