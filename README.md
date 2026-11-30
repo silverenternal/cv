@@ -25,11 +25,11 @@ cd cv
 | 环节 | 在仓库根目录执行 | 输入与输出 |
 | --- | --- | --- |
 | ① 采集与标定 | `.\run.ps1 capture -Camera 0`，采集后运行 `.\run.ps1 calibrate` | DirectShow 使用数字相机索引。按 `s` 保存、`q` 退出。左右图写入 `stereo-calib/runs/board/`，标定结果写入 `stereo-calib/runs/calib/` |
-| ② 三维点云 | `.\run.ps1 cloud -Pair 00` | 读取该次标定的深度 TIFF 和校正图，生成 `stereo-calib/runs/calib/cloud_00.ply`，单位为米 |
+| ② 三维点云 | `.\run.ps1 cloud -Pair 00` | 读取该次标定的深度 TIFF 和校正图，生成 `stereo-calib/runs/calib/cloud_00.ply`，单位为米。默认保留 3 m 内的点，可用 `-MaxDepth` 调整 |
 | ③ 深度学习 | 首先按下方说明安装推理依赖，再运行 `.\run.ps1 infer -Camera 0` 或离线命令 | 在线预览按 `q` 退出。视差和毫米深度保存在 `stereo-calib/runs/las2/` |
 | ④ 精度复核 | `.\run.ps1 measure` | 读取随库归档的九帧测量数据，打印长宽、换算宽度范围和样本标准差 |
 
-**推理环境。** 所有 x64 机器均可选择 CPU 模式。运行 `.\setup.ps1 -Inference CPU` 会安装匹配的 PyTorch、torchvision、timm，并下载 LAS2-S 权重。配有 NVIDIA 显卡及兼容驱动的机器可改用 `.\setup.ps1 -Inference CUDA`（CUDA 12.8 wheel）。Windows 上的 AMD 或 Intel 显卡可使用 CPU 路径。项目的 ROCm / MIGraphX 安装脚本用于 Linux。[PyTorch 对应版本与安装源](https://pytorch.org/get-started/previous-versions/)
+**推理环境。** 默认推理方案使用 CPU。运行 `.\setup.ps1 -Inference CPU` 会安装匹配的 PyTorch、torchvision、timm，并下载 LAS2-S 权重。配有 NVIDIA 显卡及兼容驱动的机器可改用 `.\setup.ps1 -Inference CUDA`（CUDA 12.8 wheel）。Windows 上的 AMD 或 Intel 显卡可使用 CPU 路径。项目的 ROCm / MIGraphX 安装脚本用于 Linux。[PyTorch 对应版本与安装源](https://pytorch.org/get-started/previous-versions/)
 
 ```powershell
 .\setup.ps1 -Inference CPU

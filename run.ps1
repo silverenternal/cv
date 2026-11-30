@@ -6,6 +6,7 @@ param(
     [string]$Data = 'stereo-calib/runs/board',
     [string]$Results = 'stereo-calib/runs/calib',
     [string]$Pair = '00',
+    [double]$MaxDepth = 3,
     [string]$Calib,
     [string]$Left,
     [string]$Right,
@@ -24,7 +25,7 @@ try {
     switch ($Task) {
         'capture'   { $callArgs = @('-m', 'examples.capture_stereo', '--device', "$Camera", '--out', $dataPath) }
         'calibrate' { $callArgs = @('-m', 'examples.perform_calibration', '--data-path', $dataPath, '--output-path', $resultPath) }
-        'cloud'     { $callArgs = @('-m', 'examples.export_metric_cloud', '--results', $resultPath, '--pair', $Pair) }
+        'cloud'     { $callArgs = @('-m', 'examples.export_metric_cloud', '--results', $resultPath, '--pair', $Pair, '--max-depth', $MaxDepth.ToString([CultureInfo]::InvariantCulture)) }
         'infer' {
             if ([bool]$Left -ne [bool]$Right) { throw 'Supply both -Left and -Right for offline inference.' }
             if (-not $Calib) { $Calib = Join-Path $resultPath 'calibration_results.json' }

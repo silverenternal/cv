@@ -36,11 +36,16 @@ while IFS=$'\t' read -r dir url revision; do
         while IFS= read -r -d '' src; do
             dest="${src#experiments/}"
             if [[ -e $dest ]]; then
-                cmp -s "$src" "$dest" || die "Local file differs from $src: $dest"
-            else
-                mkdir -p -- "$(dirname -- "$dest")"
-                cp -- "$src" "$dest"
+                cmp -s "$src" "$dest" && continue
+                # Upgrade a previously published overlay, preserving local edits.
+                blob=$(git hash-object --path="$src" "$dest")
+                if ! git log --format= --no-abbrev --raw HEAD -- "$src" |
+                    awk -v blob="$blob" '$4 == blob { seen = 1 } END { exit !seen }'; then
+                    die "Local file differs from $src: $dest"
+                fi
             fi
+            mkdir -p -- "$(dirname -- "$dest")"
+            cp -- "$src" "$dest"
         done < <(find "experiments/$dir" -type f -print0)
     fi
 done < upstreams.tsv
