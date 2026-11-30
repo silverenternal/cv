@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 from examples.mono_depth_fusion import (
     load_mono_model, run_mono, scale_mono_to_metric, INPUT_SIZE,
@@ -42,14 +43,13 @@ from examples.mono_depth_fusion import (
 
 # ============== 参数 ==============
 DEFAULT_CALIB = "calib_output/stereo.yaml"
-DEFAULT_DEVICE = "/dev/video0"
 DEFAULT_W, DEFAULT_H = 2560, 720   # 摄像头原始分辨率 (左右拼图)
 HALF_W = DEFAULT_W // 2             # 1280 - 每半宽度
 HALF_H = DEFAULT_H                   # 720
 
 
 def open_camera(device: str, width: int, height: int, fps: int = 30) -> cv2.VideoCapture:
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    cap = video_capture(device)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开 {device}")
     # 大分辨率必须走 MJPG 才能拿到 30fps (YUYV 会被锁到 5fps)

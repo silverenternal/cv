@@ -41,6 +41,7 @@ import numpy as np
 # 让 utils 跟现有项目对齐
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
+from stereo_calib.camera import video_capture
 
 
 def angle_between_rotations(R1: np.ndarray, R2: np.ndarray) -> float:
@@ -54,7 +55,7 @@ def angle_between_rotations(R1: np.ndarray, R2: np.ndarray) -> float:
 def load_or_capture(left_arg: str | None, right_arg: str | None, device: str | None):
     """三选一: saved pair / 单图 + device。返回 (left_bgr, right_bgr)。"""
     if device:
-        cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+        cap = video_capture(device)
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 2560)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)

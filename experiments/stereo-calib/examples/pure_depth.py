@@ -31,10 +31,10 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 
-DEFAULT_DEVICE = "/dev/video0"
 DEFAULT_W, DEFAULT_H = 2560, 720
 HALF_W, HALF_H = 1280, 720
 
@@ -47,7 +47,7 @@ COLORMAPS = [
 
 
 def open_camera(device, w=DEFAULT_W, h=DEFAULT_H, fps=30):
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    cap = video_capture(device)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)

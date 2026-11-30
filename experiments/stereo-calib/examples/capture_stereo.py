@@ -28,11 +28,11 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 from stereo_calib.charuco import CharucoBoard, CharucoBoardData
 from stereo_calib.charuco import CharucoConfig as C
 
 
-DEFAULT_DEVICE = "/dev/video0"
 DEFAULT_W, DEFAULT_H = 2560, 720  # 一体双目原始
 HALF_W, HALF_H = 1280, 720
 MIN_CORNERS = 12  # 左右都至少有 N 个 ChArUco 角点才允许保存
@@ -40,7 +40,7 @@ AUTO_COOLDOWN_SEC = 2.0  # 自动保存模式下的帧间最小间隔
 
 
 def open_camera(device: str, width: int, height: int, fps: int = 30) -> cv2.VideoCapture:
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    cap = video_capture(device)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开 {device}")
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
@@ -53,7 +53,7 @@ def open_camera(device: str, width: int, height: int, fps: int = 30) -> cv2.Vide
     actual = (
         int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
         int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-        cap.get(cv2.CAP_PROP_FRAME_HEIGHT),
+        cap.get(cv2.CAP_PROP_FPS),
     )
     print(f"[INFO] {device} -> {actual[0]}x{actual[1]} @ {actual[2]:.1f} fps")
     return cap
@@ -125,8 +125,9 @@ def main():
                 time.sleep(0.05)
                 continue
 
-            left = frame_full[:, :HALF_W]
-            right = frame_full[:, HALF_W:]
+            if frame_full.shape[:2] != (args.height, args.width) or args.width % 2:
+                raise ValueError(f"Expected side-by-side {args.width}x{args.height}, got {frame_full.shape[:2][::-1]}")
+            left, right = np.hsplit(frame_full, 2)
             gray_l = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
             gray_r = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
 

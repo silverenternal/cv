@@ -1,4 +1,4 @@
-"""Real-time calibrated stereo depth with Lite Any Stereo V2-S on ROCm.
+"""Real-time calibrated stereo depth with Lite Any Stereo V2-S on CPU, CUDA or ROCm.
 
 Run the camera on the host ROCm session:
   .venv/bin/python stereo-calib/examples/run_lite_stereo_rocm.py --camera /dev/video0
@@ -28,6 +28,9 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_ROOT = ROOT / "LiteAnyStereo"
+sys.path.insert(0, str(ROOT / "stereo-calib"))
+from stereo_calib.camera import video_capture
+
 DEFAULT_CKPT = MODEL_ROOT / "checkpoints/LAS2_S.pth"
 DEFAULT_CALIB = ROOT / "stereo-calib/results/calibration_results.json"
 
@@ -50,7 +53,7 @@ class CameraStream:
             ok, packet = self.cap.read()
             if not ok:
                 continue
-            frame = cv2.imdecode(packet, cv2.IMREAD_REDUCED_COLOR_2)
+            frame = packet if sys.platform == "win32" else cv2.imdecode(packet, cv2.IMREAD_REDUCED_COLOR_2)
             if frame is None:
                 continue
             self.sequence += 1
@@ -85,9 +88,16 @@ class StereoDepth:
         max_disp: int,
         source_scale: float = 1.0,
         compile_model: bool = True,
+        device: str = "rocm",
     ):
-        if not torch.cuda.is_available() or not torch.version.hip:
-            raise RuntimeError("ROCm GPU is unavailable. Run with the host ROCm environment.")
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "rocm" and not torch.version.hip:
+            raise RuntimeError("Install the ROCm PyTorch build or select --device cpu.")
+        self.use_gpu = device != "cpu"
+        if self.use_gpu and not torch.cuda.is_available():
+            raise RuntimeError("GPU unavailable. Check the driver and PyTorch build or select --device cpu.")
+        backend = "cuda" if self.use_gpu else "cpu"
         if not checkpoint.is_file():
             raise FileNotFoundError(f"Missing Lite Any Stereo checkpoint: {checkpoint}")
         if not MODEL_ROOT.is_dir():
@@ -130,13 +140,13 @@ class StereoDepth:
         # Store weights in FP16 as well as using FP16 autocast for activations.
         # This halves persistent parameter memory; the stereo model's output
         # stays close to the FP32-weight baseline on the camera benchmark.
-        self.model = self.model.half().cuda().eval()
-        self.compiled = compile_model
+        self.model = self.model.to(device=backend, dtype=torch.float16 if self.use_gpu else torch.float32).eval()
+        self.compiled = self.use_gpu and compile_model
         eager_model = self.model
-        if compile_model:
+        if self.compiled:
             self.model = torch.compile(self.model, mode="reduce-overhead")
         self.weight_mib = sum(p.numel() * p.element_size() for p in self.model.parameters()) / (1024 ** 2)
-        self.device_name = torch.cuda.get_device_name(0)
+        self.device_name = torch.cuda.get_device_name(0) if self.use_gpu else "CPU"
         self.peak_mem = 0
         self.peak_reserved = 0
 
@@ -147,14 +157,14 @@ class StereoDepth:
         # The model normalizes uint8 RGB inputs internally. Keep camera frames
         # byte-sized until they reach the GPU to avoid CPU float conversion
         # and reduce pinned-host/PCIe input traffic by 4x.
-        self.input_left = torch.zeros(padded_shape, device="cuda", dtype=torch.uint8)
+        self.input_left = torch.zeros(padded_shape, device=backend, dtype=torch.uint8)
         self.input_right = torch.zeros_like(self.input_left)
-        self.host_left = torch.empty((1, 3, sh, sw), dtype=torch.uint8, pin_memory=True)
-        self.host_right = torch.empty_like(self.host_left, pin_memory=True)
-        print(f"GPU warm-up for {sw}x{sh} input...", flush=True)
+        self.host_left = torch.empty((1, 3, sh, sw), dtype=torch.uint8, pin_memory=self.use_gpu)
+        self.host_right = torch.empty_like(self.host_left, pin_memory=self.use_gpu)
+        print(f"Model warm-up for {sw}x{sh} input...", flush=True)
         warm_t0 = time.perf_counter()
         try:
-            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_gpu):
                 # Reuse the same device buffers as live inference so Dynamo's
                 # reduce-overhead CUDA graph is fully captured before camera IO.
                 for _ in range(3 if self.compiled else 1):
@@ -168,10 +178,10 @@ class StereoDepth:
         except Exception as exc:
             if not self.compiled:
                 raise
-            print(f"torch.compile failed ({exc!r}); using eager ROCm inference", flush=True)
+            print(f"torch.compile failed ({exc!r}); using eager inference", flush=True)
             self.model = eager_model
             self.compiled = False
-            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_gpu):
                 self.model(
                     self.input_left,
                     self.input_right,
@@ -179,9 +189,11 @@ class StereoDepth:
                     test_mode=True,
                     batch_features=True,
                 )
-        torch.cuda.synchronize()
+        if self.use_gpu:
+            torch.cuda.synchronize()
         self.warmup_seconds = time.perf_counter() - warm_t0
-        torch.cuda.reset_peak_memory_stats()
+        if self.use_gpu:
+            torch.cuda.reset_peak_memory_stats()
 
     def infer(self, left_bgr: np.ndarray, right_bgr: np.ndarray):
         left = cv2.remap(left_bgr, *self.map1, cv2.INTER_LINEAR)
@@ -202,17 +214,19 @@ class StereoDepth:
         update_input(left_rgb, self.host_left, self.input_left)
         update_input(right_rgb, self.host_right, self.input_right)
         t0 = time.perf_counter()
-        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16):
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_gpu):
             disp = self.model(self.input_left, self.input_right, max_disp=self.max_disp, test_mode=True, batch_features=True)
-        torch.cuda.synchronize()
+        if self.use_gpu:
+            torch.cuda.synchronize()
         elapsed = time.perf_counter() - t0
         disp = disp[..., self.pad_h0:self.pad_h0 + self.out_h, self.pad_w0:self.pad_w0 + self.out_w]
         disp = disp.squeeze().float().cpu().numpy()
         valid = np.isfinite(disp) & (disp > 0)
         depth_mm = np.full_like(disp, np.nan, dtype=np.float32)
         depth_mm[valid] = self.focal_px * self.baseline_mm / disp[valid]
-        self.peak_mem = max(self.peak_mem, torch.cuda.max_memory_allocated())
-        self.peak_reserved = max(self.peak_reserved, torch.cuda.max_memory_reserved())
+        if self.use_gpu:
+            self.peak_mem = max(self.peak_mem, torch.cuda.max_memory_allocated())
+            self.peak_reserved = max(self.peak_reserved, torch.cuda.max_memory_reserved())
         return left, disp, depth_mm, elapsed
 
 
@@ -258,8 +272,10 @@ def main():
     ap.add_argument("--frames", type=int, default=0, help="stop after N camera frames; 0 runs until q")
     ap.add_argument("--inference-fps", type=float, default=30.0, help="maximum model update rate for live camera input")
     ap.add_argument("--no-display", action="store_true")
+    ap.add_argument("--device", choices=["auto", "rocm", "cuda", "cpu"],
+                    default="auto" if sys.platform == "win32" else "rocm")
     args = ap.parse_args()
-    camera_decode_scale = 0.5 if args.camera else 1.0
+    camera_decode_scale = 0.5 if args.camera and sys.platform != "win32" else 1.0
     if not 0 < args.scale <= 1:
         ap.error("--scale must be in (0, 1]")
     if not 1 <= args.inference_fps <= 30:
@@ -275,15 +291,15 @@ def main():
     # CPU thread pool adds more scheduling overhead than useful parallel work.
     cv2.setNumThreads(2)
     torch.set_num_threads(2)
-    engine = StereoDepth(args.calib, args.checkpoint, args.scale, args.max_disp, camera_decode_scale, not args.no_compile)
+    engine = StereoDepth(args.calib, args.checkpoint, args.scale, args.max_disp, camera_decode_scale, not args.no_compile, args.device)
     mode = "torch.compile" if engine.compiled else "eager"
-    print(f"GPU: {engine.device_name}; model: LAS2-S (6.04M params, FP16 weights {engine.weight_mib:.1f} MiB, {mode}); max disparity: {args.max_disp}; warm-up: {engine.warmup_seconds:.2f}s")
+    print(f"Device: {engine.device_name}; model: LAS2-S (6.04M params, weights {engine.weight_mib:.1f} MiB, {mode}); max disparity: {args.max_disp}; warm-up: {engine.warmup_seconds:.2f}s")
     print(f"calibration: baseline={engine.baseline_mm:.2f} mm; scaled rectified focal={engine.focal_px:.1f} px")
 
     cap = None
     camera_stream = None
     if args.camera:
-        cap = cv2.VideoCapture(args.camera, cv2.CAP_V4L2)
+        cap = video_capture(args.camera)
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
@@ -291,12 +307,17 @@ def main():
         # V4L2's one-buffer mode throttles this camera to ~13 FPS. Keep a small
         # driver queue and use CameraStream's one-frame queue for freshness.
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
-        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+        if sys.platform != "win32":
+            cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         if not cap.isOpened():
             raise SystemExit(f"Could not open camera {args.camera}")
         camera_stream = CameraStream(cap)
         camera_stream.start()
-        camera_stream.read()  # let V4L2 start streaming before measuring/displaying frames
+        try:
+            camera_stream.read()
+        except queue.Empty:
+            camera_stream.close()
+            raise SystemExit(f"No frames from camera {args.camera}. Check its index and MJPEG mode.")
         camera_fps = cap.get(cv2.CAP_PROP_FPS)
         if not np.isfinite(camera_fps) or camera_fps <= 0:
             camera_fps = 30.0
@@ -343,6 +364,8 @@ def main():
                 if left is None or right is None:
                     raise SystemExit("Could not read the stereo image pair")
 
+            if cap is None and (left.shape[:2][::-1] != engine.input_size or right.shape[:2] != left.shape[:2]):
+                raise SystemExit(f"Both input images must match calibration size {engine.input_size}.")
             left_rect, disparity, depth_mm, infer_s = engine.infer(left, right)
             count += 1
             fps = 1.0 / max(time.perf_counter() - frame_t0, 1e-6)
@@ -363,7 +386,7 @@ def main():
                     zcolor = cv2.applyColorMap(zu8, cv2.COLORMAP_INFERNO); zcolor[~np.isfinite(depth_mm)] = 0
                     panel = np.hstack((left_rect, dcolor, zcolor))
                     display_fps = update_fps if update_fps is not None else fps
-                    cv2.putText(panel, f"LAS2-S ROCm  {display_fps:.1f} FPS", (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
+                    cv2.putText(panel, f"LAS2-S  {display_fps:.1f} FPS", (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
                     cv2.imshow("Left | Disparity | Metric depth", panel)
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord("q"):

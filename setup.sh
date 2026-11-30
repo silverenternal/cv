@@ -27,11 +27,6 @@ TORCHVISION_VER="0.25.0+rocm7.0"
 TORCHAUDIO_VER="2.10.0+rocm7.0"
 TORCH_INDEX="https://download.pytorch.org/whl/rocm7.0"
 
-CALIB_DEPS=(
-  "opencv-contrib-python==${OPENCV_VER}"
-  matplotlib loguru tqdm dataclasses-json numpy
-)
-
 FOUNDATION_DEPS=(
   scikit-image omegaconf imgaug Ninja timm albumentations
   scipy joblib scikit-learn ruamel.yaml trimesh pyyaml imageio open3d
@@ -70,7 +65,7 @@ VUV=("$UV_BIN" pip install --python "$VPY")
 # ---------- install steps ----------
 install_calib_deps() {
   log "Installing OpenCV contrib $OPENCV_VER + stereo-calib deps"
-  "${VUV[@]}" "${CALIB_DEPS[@]}" || die "OpenCV install failed"
+  "${VUV[@]}" -r "$REPO_DIR/requirements/calibration.txt" || die "OpenCV install failed"
 }
 
 install_torch_rocm() {

@@ -1,6 +1,6 @@
 # 双目视觉实验
 
-用一台左右拼接输出的 USB 双目相机完成四个实验：标定相机，把视差恢复成有物理尺度的三维点云，用深度学习模型估计视差，以及测量键盘外壳的长宽。**标定、OpenCV 点云重建和已有测量结果的复核都可以在 CPU 上完成，无需下载权重。** 运行神经网络时，按下表下载对应模型即可。
+用一台左右拼接输出的 USB 双目相机完成四个实验：标定相机，把视差恢复成有物理尺度的三维点云，用深度学习模型估计视差，以及测量键盘外壳的长宽。Windows 原生运行入口见下方「Windows 10 / 11」。**标定、OpenCV 点云重建和已有测量结果的复核都可以在 CPU 上完成，无需下载权重。** 运行神经网络时，按下表下载对应模型即可。
 
 | 实验用途 | 要下载的文件与来源 | 本地位置（相对仓库根目录） |
 | --- | --- | --- |
@@ -9,7 +9,40 @@
 | 单目深度与双目融合，可选 | Depth Anything V2 Small 的 [ONNX 社区导出 model.onnx](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx) | 下载后命名为 `stereo-calib/models/depth_anything_v2_small.onnx` |
 | 目标检测和框内测距，可选 | Ultralytics 的 [YOLOv8n 权重 yolov8n.pt](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) | `stereo-calib/yolov8n.pt`。类别表 `stereo-calib/models/coco.names` 随项目恢复 |
 
-**环境准备。** 在 Linux 上安装 Git、Bash、Python 3.12 和 uv。除注明外，以下命令均从仓库根目录执行，括号内的 `cd` 只影响该命令组。恢复脚本按固定提交取回上游源码并应用本项目的修改。[上游版本清单](upstreams.tsv) · [本地补丁](patches/)
+## Windows 10 / 11（x64，PowerShell）
+
+安装 [Git for Windows](https://gitforwindows.org/) 和带 `py` 启动器的 [64 位 Python 3.12](https://www.python.org/downloads/windows/)。在 PowerShell 中运行以下命令。脚本创建项目专用的 `.venv-windows`，通过 Git for Windows 自带的 Bash 恢复固定版本的上游代码，之后直接使用 Windows 版 Python。全程无需手动激活环境。
+
+```powershell
+git clone https://github.com/silverenternal/cv.git
+cd cv
+.\setup.ps1
+.\run.ps1 measure
+```
+
+若 PowerShell 提示禁止运行脚本，可在当前窗口执行 `Set-ExecutionPolicy -Scope Process RemoteSigned` 后重试。多套 Python 并存时可用 `.\setup.ps1 -Python C:\Python312\python.exe` 指定解释器。基础依赖包括 NumPy 1.26.4 和带 ChArUco、ximgproc 及图形界面的 OpenCV contrib 4.10。[基础依赖清单](requirements/calibration.txt)
+
+| 环节 | 在仓库根目录执行 | 输入与输出 |
+| --- | --- | --- |
+| ① 采集与标定 | `.\run.ps1 capture -Camera 0`，采集后运行 `.\run.ps1 calibrate` | DirectShow 使用数字相机索引。按 `s` 保存、`q` 退出。左右图写入 `stereo-calib/runs/board/`，标定结果写入 `stereo-calib/runs/calib/` |
+| ② 三维点云 | `.\run.ps1 cloud -Pair 00` | 读取该次标定的深度 TIFF 和校正图，生成 `stereo-calib/runs/calib/cloud_00.ply`，单位为米 |
+| ③ 深度学习 | 首先按下方说明安装推理依赖，再运行 `.\run.ps1 infer -Camera 0` 或离线命令 | 在线预览按 `q` 退出。视差和毫米深度保存在 `stereo-calib/runs/las2/` |
+| ④ 精度复核 | `.\run.ps1 measure` | 读取随库归档的九帧测量数据，打印长宽、换算宽度范围和样本标准差 |
+
+**推理环境。** 所有 x64 机器均可选择 CPU 模式。运行 `.\setup.ps1 -Inference CPU` 会安装匹配的 PyTorch、torchvision、timm，并下载 LAS2-S 权重。配有 NVIDIA 显卡及兼容驱动的机器可改用 `.\setup.ps1 -Inference CUDA`（CUDA 12.8 wheel）。Windows 上的 AMD 或 Intel 显卡可使用 CPU 路径。项目的 ROCm / MIGraphX 安装脚本用于 Linux。[PyTorch 对应版本与安装源](https://pytorch.org/get-started/previous-versions/)
+
+```powershell
+.\setup.ps1 -Inference CPU
+$left = Get-ChildItem .\stereo-calib\runs\board\left\*.png | Select-Object -First 1
+$right = Join-Path .\stereo-calib\runs\board\right $left.Name
+.\run.ps1 infer -Left $left.FullName -Right $right -Device cpu
+```
+
+已有左右图时可跳过采集，直接指定 `-Left`、`-Right` 和该相机的 `-Calib` JSON。图片分辨率必须与标定一致。使用自己的标定数据集时，`calibrate -Data 路径 -Results 路径` 与 `cloud -Results 路径` 可以读写其他目录。若相机索引 0 是笔记本内置相机，可尝试 `-Camera 1`；采集需要相机支持 2560 × 720 左右拼接 MJPEG，并在 Windows 隐私设置中允许桌面应用访问相机。
+
+## Linux 环境
+
+安装 Git、Bash、Python 3.12 和 uv。以下四节中的 Bash 命令从仓库根目录执行，括号内的 `cd` 仅影响该命令组。Windows 用户使用上表的 PowerShell 入口，各环节的数据格式、输出和测量原理相同。[上游版本清单](upstreams.tsv) · [本地补丁](patches/)
 
 ```bash
 git clone https://github.com/silverenternal/cv.git
@@ -40,26 +73,7 @@ source .venv/bin/activate
 以下命令取第 00 对图，以校正左目的投影矩阵把每个有效深度像素还原成 XYZ，并用对应左图灰度为点着色。示例只保留相机前方 3 m 内的点，可按实验距离调整。
 
 ```bash
-(cd stereo-calib && python - <<'PY'
-from pathlib import Path
-import cv2
-import numpy as np
-from examples.depth_visualization import save_ply
-from stereo_calib.utils.load_calibration import load_stereo_calibration
-
-root = Path("runs/calib")
-pair = "00"
-P = load_stereo_calibration(root / "calibration_results.json").P1
-z = cv2.imread(str(root / "raw_depth_map" / f"{pair}.tiff"), cv2.IMREAD_UNCHANGED)
-stereo = cv2.imread(str(root / "stereo_rectified" / f"{pair}.png"))
-v, u = np.where(np.isfinite(z) & (z > 0) & (z < 3))
-depth = z[v, u]
-x = (u - P[0, 2]) * depth / P[0, 0]
-y = (v - P[1, 2]) * depth / P[1, 1]
-save_ply(root / f"cloud_{pair}.ply", np.column_stack((x, y, depth)), stereo[v, u])
-print(f"已导出 {len(depth)} 个点，单位为米")
-PY
-)
+(cd stereo-calib && python -m examples.export_metric_cloud --results runs/calib --pair 00 --max-depth 3)
 ```
 
 用 MeshLab 或 CloudCompare 打开 `stereo-calib/runs/calib/cloud_00.ply`，检查板面是否平整、前后层次和尺度是否合理。若需要 **STL 三角网格**，先裁出目标并去除离群点，估计并统一法线朝向，再用 Ball Pivoting 或 Poisson 重建表面，检查孔洞和跨空隙的面片后导出 STL。下游软件若按毫米读取 STL，导出前将坐标乘以 1000。单个视角只观测到朝向相机的表面。[Open3D 表面重建示例](https://www.open3d.org/docs/release/tutorial/geometry/surface_reconstruction.html)
@@ -68,7 +82,7 @@ PY
 
 ### LiteAnyStereo V2-S（ROCm 主例）
 
-此入口要求 PyTorch 能访问 AMD ROCm GPU。先恢复源码，安装 ROCm 版 PyTorch、timm 和下载工具。下载命令仅取本脚本使用的 S 型权重。
+下面的 Linux 加速示例使用 AMD ROCm GPU。先恢复源码，安装 ROCm 版 PyTorch、timm 和下载工具。下载命令仅取本脚本使用的 S 型权重。
 
 ```bash
 bash prepare.sh LiteAnyStereo
@@ -115,16 +129,5 @@ python stereo-calib/examples/run_lite_stereo_rocm.py \
 **如何复核。** 仓库公开了逐帧结果、标定 JSON 和报告。原始九对照片与完整轮廓拟合入口未随库发布，因此下面复算的是归档数据的统计量。280 mm 和 115 mm 来自历史记录；验证“两边绝对误差均在 1 mm 内”还需用独立量具测量同一外壳边界，逐边比较视觉估计与实测值。[逐帧数据](samples/keyboard/measurement.json) · [标定与重建报告](docs/双目立体视觉重建-实验报告.docx)
 
 ```bash
-python - <<'PY'
-import json
-from pathlib import Path
-from statistics import stdev
-
-data = json.loads(Path("samples/keyboard/measurement.json").read_text())
-median = data["measured_on_median_image"]
-length, width = median["length_mm"], median["width_mm"]
-widths = [280 * f["width_mm"] / f["length_mm"] for f in data["per_frame"]]
-print(f"中位图直接估计 {length:.2f} × {width:.2f} mm，换算宽度 {280 * width / length:.2f} mm")
-print(f"{len(widths)} 帧换算宽度 {min(widths):.2f}–{max(widths):.2f} mm，样本标准差 {stdev(widths):.2f} mm")
-PY
+python scripts/check_measurement.py
 ```

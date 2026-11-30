@@ -38,11 +38,11 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 
 DEFAULT_CALIB = "calib_output/stereo.yaml"
-DEFAULT_DEVICE = "/dev/video0"
 DEFAULT_W, DEFAULT_H = 2560, 720
 HALF_W = DEFAULT_W // 2
 HALF_H = DEFAULT_H
@@ -168,7 +168,7 @@ def draw_box(vis: np.ndarray, x1: int, y1: int, x2: int, y2: int,
 
 
 def open_camera(device: str, width: int, height: int, fps: int = 30) -> cv2.VideoCapture:
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    cap = video_capture(device)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开 {device}")
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))

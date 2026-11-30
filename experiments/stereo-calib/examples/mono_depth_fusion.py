@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 
@@ -115,7 +116,7 @@ def colorize(z_mm, z_min=200, z_max=5000, cmap=cv2.COLORMAP_INFERNO):
 # 摄像头 + SGBM
 # ============================================================
 def open_camera(device, width=DEFAULT_W, height=DEFAULT_H, fps=30):
-    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    cap = video_capture(device)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开 {device}")
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
@@ -152,7 +153,7 @@ def build_sgbm(num_disp=64, block_size=5):
 def main():
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--onnx", default="models/depth_anything_v2_small.onnx")
-    ap.add_argument("--device", default="/dev/video0")
+    ap.add_argument("--device", default=DEFAULT_DEVICE)
     ap.add_argument("--calib", default="calib_output/stereo.yaml",
                     help="stereo 标定 yaml (用 SGBM 给 mono 做 metric 校准)")
     ap.add_argument("--scale", type=float, default=0.5,

@@ -15,6 +15,7 @@ while IFS=$'\t' read -r dir url revision; do
     if [[ ! -e $dir ]]; then
         mkdir -p -- "$(dirname -- "$dir")"
         git init -q "$dir"
+        git -C "$dir" config core.autocrlf false
         git -C "$dir" remote add origin "$url"
     fi
     [[ -d $dir/.git || -f $dir/.git ]] || die "Expected a Git checkout at $dir"
