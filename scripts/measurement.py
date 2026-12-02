@@ -22,14 +22,25 @@ def select_box(items, target_class, min_confidence, camera):
     for detection in items:
         if not isinstance(detection, dict):
             raise InvalidFrame("each detection must be an object")
-        if detection.get("class") != target_class:
+        if target_class not in (detection.get("class"), detection.get("name")):
             continue
         confidence = float(detection["confidence"])
         if not np.isfinite(confidence) or not 0 <= confidence <= 1:
             raise InvalidFrame("invalid detection confidence")
         if confidence < min_confidence:
             continue
-        box = np.asarray(detection["xyxy"], dtype=float)
+        if "xyxy" in detection:
+            coordinates = detection["xyxy"]
+        else:
+            # Results.summary(normalize=False) stores axis-aligned boxes by key.
+            box_fields = detection.get("box")
+            keys = ("x1", "y1", "x2", "y2")
+            if not isinstance(box_fields, dict) or set(box_fields) != set(keys):
+                raise InvalidFrame("expected an axis-aligned Ultralytics box with x1,y1,x2,y2 or an xyxy array")
+            coordinates = [box_fields[key] for key in keys]
+        box = np.asarray(coordinates, dtype=float)
+        if box.shape == (4,) and np.all((box >= 0) & (box <= 1)):
+            raise InvalidFrame("xyxy appears normalized; export full-image pixels with normalize=False")
         if (box.shape != (4,) or not np.isfinite(box).all() or np.any(box[:2] < 0)
                 or np.any(box[2:] > camera.size) or np.any(box[2:] - box[:2] < 8)):
             raise InvalidFrame("invalid xyxy ROI in raw image pixels")

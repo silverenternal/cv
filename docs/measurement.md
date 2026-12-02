@@ -35,6 +35,15 @@ python scripts/measurement.py --calib samples/keyboard/calibration_results.json 
 }
 ```
 
+已有 Ultralytics 的检测导出时，将左右目的 `Results.to_json(normalize=False)` 文件路径分别填入相应视图的 `detections` 即可。也可以直接填入 `Results.summary(normalize=False)` 返回的列表。程序按 `name` 匹配字符串目标类别，也支持设置数值型 `target_class` 匹配模型的类别 ID。以下是单目轴对齐检测导出的示例。每个视图使用该眼对应的文件。[Ultralytics Results.summary 定义](https://docs.ultralytics.com/reference/engine/results/#ultralytics.engine.results.Results.summary)
+
+```json
+[{"name": "keyboard", "class": 66, "confidence": 0.92,
+  "box": {"x1": 320, "y1": 210, "x2": 960, "y2": 530}}]
+```
+
+已有 `normalize=True` 的记录可用原始单目宽度换算 x、原始高度换算 y，再传像素值。程序会拒绝 0–1 范围的框和带八个坐标键的旋转框（OBB）。
+
 - `xyxy` 采用 `[xmin, ymin, xmax, ymax]` 像素。单目外部 JSON 与内联数组的字段完全一致。每个视图必须恰好有一个指定类别的候选框达到 `--min-confidence`（默认 0.5）。同类多物体需要先根据已知目标身份选择正确的左右实例。
 - 提供角点时，每个视图使用 `"corners_px": [[u0,v0], [u1,v1], [u2,v2], [u3,v3]]` 替代 `detections`，图像为可选项。沿轮廓一圈标注，左右两组的同一序号须指向同一个物理角点。圆角物体用同一表面直边的延长线交点，并在两眼采用相同的外壳边界。若同时提供框与点，会验证每个角点是否落在目标框内。
 - 项目早期的 `model_comparison/yolo_detections.json` 使用 `box`、`confidence` 和 `mask_pixels`。若有该归档，先核对两条记录的眼别、实际类别、配套图片及导出时的坐标系，再为每一眼分别构建数组，如 `[{"class":"keyboard","confidence":0.92,"xyxy":[353,321,1278,518]}]`。该例保留了历史第一项的框坐标，置信度在文中四舍五入，转换代码应保留原值。来自校正图、缩放图、拼接帧或 letterbox 的框须映回对应原图像素；校正变换有畸变时要变换轮廓再重建包围框。历史平放组的框与后续立放组是不同采集。

@@ -63,6 +63,8 @@ $right = Join-Path .\stereo-calib\runs\board\right $left.Name
 
 已有左右图时可跳过采集，直接指定 `-Left`、`-Right` 和该相机的 `-Calib` JSON。图片分辨率必须与标定一致。使用自己的标定数据集时，`calibrate -Data 路径 -Results 路径` 与 `cloud -Results 路径` 可以读写其他目录。若相机索引 0 是笔记本内置相机，可尝试 `-Camera 1`；采集需要相机支持 2560 × 720 左右拼接 MJPEG，并在 Windows 隐私设置中允许桌面应用访问相机。
 
+本仓库的 [Windows 验证工作流](https://github.com/silverenternal/cv/actions/workflows/windows.yml) 默认执行标定、网格导出与离线测量，并跳过模型推理。
+
 **历史验证。** 11 月 30 日，GitHub 的 Windows x64 运行器已从空环境完成依赖安装和 LAS2-S 权重下载，并用合成双目图跑通标定、PLY 导出、CPU 离线推理和归档测量复核。USB 相机的 DirectShow 采集和 NVIDIA CUDA 推理仍需对应硬件验证。[Windows 验证记录](https://github.com/silverenternal/cv/actions/runs/46423591909)
 
 ## Linux 环境
@@ -149,7 +151,7 @@ python scripts/measurement.py --demo --output runs/measurement-demo
 python scripts/measurement.py --manifest frames.json --calib calibration_results.json --output runs/my-measurement
 ```
 
-Windows 可以运行 `.\run.ps1 measure -Synthetic -OutDir runs/measurement-demo`。有已保存的 YOLO 结果时，用检测框限定搜索区域，最终边长由两目轮廓与相机几何决定。输入坐标、框格式和质量筛选见[离线测量说明](docs/measurement.md)。
+Windows 可以运行 `.\run.ps1 measure -Synthetic -OutDir runs/measurement-demo`。已有 Ultralytics 的左右目检测结果时，可直接读取 `Results.summary(normalize=False)` 导出的像素框 JSON。检测框限定搜索区域，最终边长由两目轮廓与相机几何决定。输入坐标、框格式和质量筛选见[离线测量说明](docs/measurement.md)。
 
 **真实数据复核。** 固定四个 ChArUco 角点的 28 对实拍记录中，26 对通过质量检查，估计中位数为 **174.77 × 99.61 mm**（板面参照 175 × 100 mm）。用默认门槛重测真实键盘时，九帧自动轮廓全部被拒绝，报告保留诊断原因。合成和板面结果均不足以证明实物键盘达到 1 mm 绝对精度。[可重放的板面角点](samples/board/observations.json)
 

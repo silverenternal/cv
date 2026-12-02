@@ -94,6 +94,33 @@ class StereoMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidFrame, "xyxy"):
             select_box([dict(item, xyxy=[.2, .2, .6, .6])], "keyboard", .5, cam)
 
+    def test_ultralytics_pixel_json_replay(self):
+        # Model-free example of the fields written by Results.to_json(normalize=False).
+        data = read_json(self.manifest)
+        data["frames"] = data["frames"][:1]
+        for side in ("left", "right"):
+            view = data["frames"][0][side]
+            original = view["detections"][0]
+            coords = dict(zip(("x1", "y1", "x2", "y2"), original["xyxy"]))
+            prediction = {"name": "keyboard", "class": 66, "confidence": .91, "box": coords}
+            saved = self.manifest.parent / f"{side}-ultralytics.json"
+            saved.write_text(json.dumps([dict(prediction, name="mouse", **{"class": 64}), prediction]))
+            view["detections"] = saved.name
+        manifest = self.manifest.parent / "ultralytics.json"
+        manifest.write_text(json.dumps(data))
+        output = self.root / "ultralytics"
+        output.mkdir()
+        report = run(self.calib, manifest, output)
+        self.assertTrue(report["frames"][0]["accepted"])
+        self.assertLess(abs(report["summary"]["length_mm"] - 280), .75)
+        np.testing.assert_allclose(select_box([prediction], 66, .5, self.rig.right), original["xyxy"])
+        normalized = dict(prediction, box={"x1": .1, "x2": .7, "y1": .2, "y2": .9})
+        with self.assertRaisesRegex(InvalidFrame, "normalize=False"):
+            select_box([normalized], "keyboard", .5, self.rig.right)
+        obb = dict(prediction, box=dict(coords, x3=10, x4=20, y3=50, y4=60))
+        with self.assertRaisesRegex(InvalidFrame, "axis-aligned"):
+            select_box([obb], "keyboard", .5, self.rig.right)
+
     def test_bad_frame_excluded_from_summary(self):
         data = read_json(self.manifest)
         data["frames"] = data["frames"][:2]
