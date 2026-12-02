@@ -26,12 +26,15 @@ def load_metric_pair(results_root: Path, pair_id: str, image_size):
     """Load the raw metric TIFF and its aligned left BGR image."""
     depth_path = results_root / "raw_depth_map" / f"{pair_id}.tiff"
     color_path = results_root / "stereo_rectified" / f"{pair_id}.png"
-    depth = cv2.imread(str(depth_path), cv2.IMREAD_UNCHANGED)
-    color = cv2.imread(str(color_path), cv2.IMREAD_COLOR)
-    if depth is None:
+    if not depth_path.is_file():
         raise FileNotFoundError(f"Missing metric depth TIFF: {depth_path}")
-    if color is None:
+    if not color_path.is_file():
         raise FileNotFoundError(f"Missing rectified image: {color_path}")
+    # OpenCV 4.10 on Windows can read Unicode paths through Python's file API.
+    depth = cv2.imdecode(np.fromfile(depth_path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    color = cv2.imdecode(np.fromfile(color_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if depth is None or color is None:
+        raise ValueError(f"Could not decode metric depth or rectified image for pair {pair_id}.")
     width, height = image_size
     if depth.shape != (height, width) or not np.issubdtype(depth.dtype, np.floating):
         raise ValueError("Depth TIFF must be single-channel floating point metres at calibration resolution.")
@@ -167,7 +170,7 @@ def plot_with_open3d(pts: np.ndarray, color_bgr: np.ndarray):
     pcd.estimate_normals(search_param=o3d.geometry.KDTreeSearchParamKNN(knn=30))
     pcd.orient_normals_towards_camera_location(camera_location=np.array([0.0, 0.0, 0.0]))
 
-    print(f"[OPEN3D] 显示点云 ({len(pts)} pts).  按 q 退出 / 鼠标拖动旋转 / 滚轮缩放")
+    print(f"[OPEN3D] {len(pts)} points. Drag to rotate, scroll to zoom, press q to exit.")
     o3d.visualization.draw_geometries(
         [pcd],
         window_name="Stereo Point Cloud (metres)",
@@ -178,6 +181,9 @@ def plot_with_open3d(pts: np.ndarray, color_bgr: np.ndarray):
 
 
 def main():
+    # Preserve exports when a redirected Windows console cannot encode the output path.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--calib", type=Path, help="标定文件（默认使用结果目录中的 calibration_results.json）")
     ap.add_argument("--results", default="results")
@@ -214,7 +220,7 @@ def main():
         try:
             plot_with_open3d(flat[keep], flat_bgr[keep])
         except Exception as e:
-            print(f"[WARN] open3d 渲染失败: {e}")
+            print(f"[WARN] Open3D rendering failed: {e}")
 
     if args.mode in ("mpl", "ply", "all"):
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -224,7 +230,7 @@ def main():
     if args.mode in ("ply", "all"):
         ply_path = save_dir / f"cloud_{args.pair_id}.ply"
         save_ply(ply_path, flat[keep], flat_bgr[keep])
-        print(f"[SAVE] {ply_path}  (用 MeshLab / CloudCompare 打开)")
+        print(f"[SAVE] {ply_path}")
 
 
 if __name__ == "__main__":
