@@ -1,0 +1,120 @@
+"""Offline stereo metrology tests. Run with python -m unittest discover -s tests -p test_measurement.py."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import cv2
+import numpy as np
+
+from measurement import choose_fit, read_json, run, select_box
+from measurement_demo import create_demo
+from measurement_geometry import InvalidFrame, StereoRig, rectangle_points
+
+
+class StereoMeasurementTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cv2.setNumThreads(1)
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        cls.calib, cls.manifest = create_demo(cls.root / "fixture")
+        cls.rig = StereoRig(read_json(cls.calib))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_exact_raw_points_distortion_and_tilt(self):
+        xyz = rectangle_points(np.array([.42, -.24, .31, .02, .03, .81, .28, .115]))
+        left, right = self.rig.projections(xyz)
+        result, _ = choose_fit(self.rig, left, right, True, .1)
+        np.testing.assert_allclose([result["length_mm"], result["width_mm"]], [280, 115], atol=1e-5)
+        self.assertLess(result["joint_reprojection_rms_px"], 1e-6)
+
+    def test_uncertain_correspondence_and_far_object_rejected(self):
+        xyz = rectangle_points(np.array([.18, .12, .02, .02, .03, .85, .28, .115]))
+        left, right = self.rig.projections(xyz)
+        wrong = right.copy()
+        wrong[2, 1] += 29
+        with self.assertRaisesRegex(InvalidFrame, "residual"):
+            choose_fit(self.rig, left, wrong, True, 2.)
+        far = xyz + [0, 0, 8]
+        with self.assertRaisesRegex(InvalidFrame, "angle"):
+            choose_fit(self.rig, *self.rig.projections(far), True, 2.)
+        with self.assertRaisesRegex(InvalidFrame, "behind a camera"):
+            choose_fit(self.rig, right, left, True, 2.)
+
+    def test_known_ground_truth_and_box_bias(self):
+        output = self.root / "valid"
+        output.mkdir()
+        report = run(self.calib, self.manifest, output)
+        summary = report["summary"]
+        self.assertEqual(summary["accepted"], 5)
+        self.assertLess(abs(summary["length_mm"] - 280), .75)
+        self.assertLess(abs(summary["width_mm"] - 115), .75)
+        frames = read_json(self.manifest)["frames"]
+        naive = []
+        for frame, measured in zip(frames, report["frames"]):
+            boxes = [np.array(frame[s]["detections"][0]["xyxy"]) for s in ("left", "right")]
+            left, right = [(b[:2] + b[2:])[None, :] / 2 for b in boxes]
+            center, _ = self.rig.triangulate(left, right)
+            # Common box-only approximation: convert the axis-aligned left box
+            # to physical extents using stereo centre depth and pinhole intrinsics.
+            naive.append((boxes[0][2:] - boxes[0][:2]) * center[0, 2] * 1000 /
+                         np.diag(self.rig.left.K)[:2])
+            self.assertTrue((output / measured["overlay"]).is_file())
+        self.assertTrue(np.all(np.median(naive, axis=0) - [280, 115] > 10))
+        self.assertIsNotNone(summary["length_sample_sd_mm"])
+
+    def test_archived_raw_corner_rejection_preserves_diagnostics(self):
+        archive = Path(__file__).resolve().parents[1] / "samples" / "keyboard"
+        output = self.root / "archived"
+        output.mkdir()
+        report = run(archive / "calibration_results.json", archive / "measurement_corner_review.json", output)
+        entry = report["frames"][0]
+        self.assertFalse(entry["accepted"])
+        self.assertAlmostEqual(entry["joint_reprojection_rms_px"], 6.69, delta=.05)
+        self.assertNotIn("length_mm", entry)
+        self.assertNotIn("width_mm", report["summary"])
+        self.assertTrue((output / entry["overlay"]).is_file())
+
+    def test_detection_replay_errors(self):
+        item = {"class": "keyboard", "confidence": .88, "xyxy": [100, 100, 320, 200]}
+        cam = self.rig.left
+        with self.assertRaisesRegex(InvalidFrame, "found 2"):
+            select_box([item, item], "keyboard", .5, cam)
+        with self.assertRaisesRegex(InvalidFrame, "found 0"):
+            select_box([item], "keyboard", .90, cam)
+        with self.assertRaisesRegex(InvalidFrame, "xyxy"):
+            select_box([dict(item, xyxy=[.2, .2, .6, .6])], "keyboard", .5, cam)
+
+    def test_bad_frame_excluded_from_summary(self):
+        data = read_json(self.manifest)
+        data["frames"] = data["frames"][:2]
+        data["frames"][0]["left"]["image"] = "missing.png"
+        data["frames"][1]["left"]["detections"] = "saved.json"
+        (self.manifest.parent / "saved.json").write_text(
+            json.dumps(read_json(self.manifest)["frames"][1]["left"]["detections"]))
+        path = self.manifest.parent / "mixed.json"
+        path.write_text(json.dumps(data))
+        output = self.root / "mixed"
+        output.mkdir()
+        report = run(self.calib, path, output)
+        self.assertEqual(report["summary"]["rejected"], 1)
+        self.assertEqual(report["summary"]["accepted"], 1)
+        self.assertIsNone(report["summary"]["length_sample_sd_mm"])
+        self.assertIn("missing.png", report["frames"][0]["reason"])
+        data["coordinate_space"] = "rectified_pixels"
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "raw_pixels"):
+            run(self.calib, path, output)
+
+
+if __name__ == "__main__":
+    unittest.main()

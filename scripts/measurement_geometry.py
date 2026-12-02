@@ -1,0 +1,226 @@
+"""CPU stereo geometry for a planar rectangular target in raw, full-resolution views."""
+import os
+from dataclasses import dataclass
+
+os.environ.setdefault("OPENCV_OPENCL_RUNTIME", "disabled")
+import cv2
+import numpy as np
+
+
+class InvalidFrame(ValueError):
+    pass
+
+
+@dataclass
+class Camera:
+    K: np.ndarray
+    D: np.ndarray
+    size: tuple
+
+    @classmethod
+    def load(cls, data):
+        K = np.asarray(data["camera_matrix"], dtype=float)
+        D = np.asarray(data["dist_coeffs"], dtype=float).reshape(-1)
+        size = (int(data["image_width"]), int(data["image_height"]))
+        if (K.shape != (3, 3) or D.size not in (4, 5, 8, 12, 14)
+                or not np.isfinite(K).all() or not np.isfinite(D).all()
+                or min(K[0, 0], K[1, 1], *size) <= 0):
+            raise ValueError("Invalid intrinsics, distortion or image size")
+        return cls(K, D, size)
+
+    def rays(self, uv):
+        uv = np.ascontiguousarray(uv, dtype=float).reshape(-1, 1, 2)
+        return cv2.undistortPointsIter(uv, self.K, self.D, None, None,
+                                       (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 1e-10)).reshape(-1, 2)
+
+    def project(self, xyz):
+        return cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), self.K, self.D)[0].reshape(-1, 2)
+
+
+class StereoRig:
+    def __init__(self, data):
+        self.left = Camera.load(data["left_camera_calibration_data"])
+        self.right = Camera.load(data["right_camera_calibration_data"])
+        self.R = np.asarray(data["rot"], dtype=float)
+        self.T = np.asarray(data["trans"], dtype=float).reshape(3)  # metres, left -> right
+        if (self.R.shape != (3, 3) or not np.isfinite(self.T).all()
+                or not np.allclose(self.R.T @ self.R, np.eye(3), atol=1e-5)
+                or not np.isclose(np.linalg.det(self.R), 1) or np.linalg.norm(self.T) < 1e-7):
+            raise ValueError("Invalid stereo extrinsics or zero baseline")
+
+    def projections(self, xyz):
+        return np.stack([self.left.project(xyz), self.right.project(xyz @ self.R.T + self.T)])
+
+    def triangulate(self, left, right):
+        l, r = self.left.rays(left), self.right.rays(right)
+        P = np.column_stack((np.eye(3), np.zeros(3)))
+        Q = np.column_stack((self.R, self.T))
+        h = cv2.triangulatePoints(P, Q, l.T, r.T)
+        if not np.isfinite(h).all() or np.any(np.abs(h[3]) < 1e-10):
+            raise InvalidFrame("untriangulable corners")
+        xyz = (h[:3] / h[3]).T.copy()
+        other = xyz @ self.R.T + self.T
+        if np.min(xyz[:, 2]) <= 0 or np.min(other[:, 2]) <= 0:
+            raise InvalidFrame("corners behind a camera")
+        a = xyz / np.linalg.norm(xyz, axis=1)[:, None]
+        b = (other @ self.R) / np.linalg.norm(other, axis=1)[:, None]
+        angles = np.degrees(np.arccos(np.clip((a * b).sum(axis=1), -1, 1)))
+        if angles.min() < 1:
+            raise InvalidFrame(f"weak triangulation angle {angles.min():.3f} deg (< 1)")
+        return xyz, angles
+
+
+def rectangle_points(params):
+    rot = cv2.Rodrigues(params[:3])[0]
+    a, b = params[6:8] / 2
+    local = np.array([[-a, -b, 0], [a, -b, 0], [a, b, 0], [-a, b, 0]])
+    return local @ rot.T + params[3:6]
+
+
+def fit_rectangle(rig, left, right):
+    """Fit one rectangle to both distorted images using damped least squares."""
+    xyz, angles = rig.triangulate(left, right)
+    edge = (np.roll(xyz, -1, axis=0) - xyz)
+    sides = np.linalg.norm(edge, axis=1)
+    U = edge[0] - edge[2]
+    normal = np.cross(U, edge[1] - edge[3])
+    if min(sides) <= 0 or min(np.linalg.norm(U), np.linalg.norm(normal)) < 1e-9:
+        raise InvalidFrame("degenerate corners")
+    U /= np.linalg.norm(U)
+    normal /= np.linalg.norm(normal)
+    rotation = np.column_stack((U, np.cross(normal, U), normal))
+    pose = np.r_[cv2.Rodrigues(rotation)[0].ravel(), xyz.mean(axis=0),
+                 sides[::2].mean(), sides[1::2].mean()]
+    observed = np.stack((left, right))
+
+    def residual(p):
+        return (rig.projections(rectangle_points(p)) - observed).ravel()
+
+    step_size = np.array([1e-6] * 8)
+    damping = 1e-3
+    for _ in range(35):
+        errors = residual(pose)
+        jac = np.column_stack([(residual(pose + delta) - errors) / step_size[i]
+                               for i, delta in enumerate(np.diag(step_size))])
+        H = jac.T @ jac
+        delta = np.linalg.solve(H + damping * np.diag(np.maximum(np.diag(H), 1)), -(jac.T @ errors))
+        trial = pose + delta
+        if min(trial[6:]) > 0 and np.linalg.norm(residual(trial)) < np.linalg.norm(errors):
+            pose = trial
+            damping = max(damping / 3, 1e-9)
+            if np.linalg.norm(delta) < 1e-8:
+                break
+        else:
+            damping *= 5
+            if damping > 1e9:
+                break
+    fitted = rectangle_points(pose)
+    if min(fitted[:, 2].min(), (fitted @ rig.R.T + rig.T)[:, 2].min()) <= 0:
+        raise InvalidFrame("fitted rectangle behind a camera")
+    pix = rig.projections(fitted)
+    dist = np.linalg.norm(pix - observed, axis=-1)
+    side_mm = sorted(pose[6:] * 1000, reverse=True)
+    return {
+        "length_mm": float(side_mm[0]), "width_mm": float(side_mm[1]),
+        "min_ray_angle_deg": float(angles.min()),
+        "joint_reprojection_rms_px": float(np.sqrt(np.mean(dist**2))),
+        "worst_corner_error_px": float(dist.max()),
+        "triangulated_opposite_sides_mm": (sides * 1000).tolist(),
+        "fitted_corners_left_camera_mm": (fitted * 1000).tolist(),
+        "projected_corners_px": pix.tolist(),
+    }
+
+
+def check_corners(points, camera):
+    points = np.asarray(points, dtype=float)
+    if points.shape != (4, 2) or not np.isfinite(points).all():
+        raise InvalidFrame("four finite image corners required")
+    if np.any(points < 0) or np.any(points >= camera.size):
+        raise InvalidFrame("corners outside image")
+    contour = points.astype(np.float32)
+    if not cv2.isContourConvex(contour) or cv2.contourArea(contour) < 100:
+        raise InvalidFrame("corners must follow a convex perimeter of at least 100 px^2")
+    return points
+
+
+def roi_outline(image, box, camera):
+    """Extract the exterior boundary in an ROI and intersect four robustly fitted edge lines."""
+    height, width = image.shape[:2]
+    x, y = np.maximum(np.floor(box[:2]).astype(int) - 5, 0)
+    xx, yy = np.minimum(np.ceil(box[2:]).astype(int) + 5, [width, height])
+    color_crop = image[y:yy, x:xx]
+    crop = cv2.GaussianBlur(cv2.cvtColor(color_crop, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    edge = cv2.Canny(crop, 35, 105)
+    box_area = (box[2] - box[0]) * (box[3] - box[1])
+
+    def quadrilaterals(mask):
+        contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        candidates = []
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area < .30 * box_area:
+                continue
+            length = cv2.arcLength(c, True)
+            poly = cv2.approxPolyDP(c, .025 * length, True).reshape(-1, 2)
+            if len(poly) != 4 or not cv2.isContourConvex(poly) or cv2.contourArea(poly) < .85 * area:
+                continue
+            candidates.append((area, poly.astype(float), c.reshape(-1, 2).astype(float)))
+        return candidates
+
+    candidates = quadrilaterals(edge)
+    if not candidates:
+        # Rounded, occluded edge pixels can split the Canny outline. Use the saved
+        # box to seed foreground segmentation and still require real image gradients.
+        x0, y0 = np.floor(box[:2]).astype(int) - [x, y]
+        x1, y1 = np.ceil(box[2:]).astype(int) - [x, y]
+        if x0 == y0 == 0 and (y1, x1) == crop.shape:
+            raise InvalidFrame("ROI needs surrounding background for segmentation")
+        mask = np.zeros(crop.shape, np.uint8)
+        cv2.setRNGSeed(11)
+        cv2.grabCut(color_crop, mask, (int(x0), int(y0), int(x1-x0), int(y1-y0)),
+                    None, None, 3, cv2.GC_INIT_WITH_RECT)
+        candidates = quadrilaterals(np.uint8(mask % 2 * 255))
+    if not candidates:
+        raise InvalidFrame("no complete quadrilateral boundary in ROI")
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, poly, contour = candidates[0]
+    # Canny often returns both sides of the same one-pixel outline.
+    for area, other, _ in candidates[1:]:
+        if area < .8 * candidates[0][0]:
+            break
+        nearest = np.linalg.norm(other[:, None] - poly[None, :], axis=-1).min(axis=1)
+        if nearest.max() > 5:
+            raise InvalidFrame("multiple plausible object contours")
+    if cv2.contourArea(poly.astype(np.float32), oriented=True) < 0:
+        poly = poly[::-1]
+    lines = []
+    for start, end in zip(poly, np.roll(poly, -1, axis=0)):
+        vec = end - start
+        side = np.linalg.norm(vec)
+        t = ((contour - start) @ vec) / side**2
+        normal = np.array([-vec[1], vec[0]]) / side
+        support = contour[(t > .12) & (t < .88) & (np.abs((contour - start) @ normal) < max(3., .025 * side))]
+        if len(support) < 8:
+            raise InvalidFrame("insufficient edge support")
+        # Locate the intensity transition between pixels, then fit in an ideal
+        # pinhole plane; a straight physical edge can be curved in the raw view.
+        offsets = np.arange(-2., 2.01, .25, dtype=np.float32)
+        sample = support[:, None, :] + offsets[None, :, None] * normal
+        values = cv2.remap(crop, sample[:, :, 0].astype(np.float32), sample[:, :, 1].astype(np.float32),
+                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(float)
+        gradients = np.abs(np.diff(values, axis=1))
+        good = gradients.sum(axis=1) > 15
+        if good.sum() < 8:
+            raise InvalidFrame("insufficient edge contrast")
+        shifts = gradients[good] @ ((offsets[1:] + offsets[:-1]) / 2) / gradients[good].sum(axis=1)
+        raw = support[good] + shifts[:, None] * normal + [x, y]
+        rays = camera.rays(raw)
+        vx, vy, cx, cy = cv2.fitLine(rays.astype(np.float32), cv2.DIST_HUBER, .001, 1e-6, 1e-6).ravel()
+        lines.append(np.array([-vy, vx, vy * cx - vx * cy]))
+    vertices = []
+    for a, b in zip(np.roll(lines, 1, axis=0), lines):
+        hit = np.cross(a, b)
+        if abs(hit[2]) < .1:
+            raise InvalidFrame("adjacent edge lines nearly parallel")
+        vertices.append(hit / hit[2])
+    return camera.project(np.asarray(vertices, dtype=float))

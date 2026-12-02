@@ -1,33 +1,12 @@
 #!/usr/bin/env python
 # Guarded smoke test for FoundationStereo on ROCm/RX 7800 XT.
-# Run with: source ../.venv/bin/activate && python smoke_test.py
-import os, sys, time
+# Run explicitly with: python smoke_test.py --device gpu
 import argparse
+import os
+import sys
+import time
 
-# Hard-pin to discrete GPU BEFORE importing torch.
-os.environ.setdefault('HIP_VISIBLE_DEVICES', '0')
-
-import torch
-import imageio.v2 as imageio
-import numpy as np
-import cv2
-from omegaconf import OmegaConf
-
-# FoundationStereo needs this to find its packages.
 CODE_DIR = os.path.dirname(os.path.realpath(__file__))
-sys.path.append(f'{CODE_DIR}/')
-sys.path.append(f'{CODE_DIR}/core/')
-
-from core.foundation_stereo import FoundationStereo
-from core.utils.utils import InputPadder
-
-
-def mem_mb():
-    return torch.cuda.memory_allocated() / 1024**2
-
-
-def mem_max_mb():
-    return torch.cuda.max_memory_allocated() / 1024**2
 
 
 def main():
@@ -38,7 +17,25 @@ def main():
     p.add_argument('--out', default=f'{CODE_DIR}/output_smoke/')
     p.add_argument('--scale', type=float, default=0.5)
     p.add_argument('--iters', type=int, default=16)
+    p.add_argument('--device', choices=['gpu'], required=True,
+                   help='explicitly run the hardware smoke test on the first visible GPU')
     args = p.parse_args()
+
+    import cv2
+    import imageio.v2 as imageio
+    import numpy as np
+    import torch
+    from omegaconf import OmegaConf
+
+    sys.path.append(f'{CODE_DIR}/core/')
+    from core.foundation_stereo import FoundationStereo
+    from core.utils.utils import InputPadder
+
+    def mem_mb():
+        return torch.cuda.memory_allocated() / 1024**2
+
+    def mem_max_mb():
+        return torch.cuda.max_memory_allocated() / 1024**2
 
     os.makedirs(args.out, exist_ok=True)
     assert torch.cuda.is_available(), "no GPU visible"

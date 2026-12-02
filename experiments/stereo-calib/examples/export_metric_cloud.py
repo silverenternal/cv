@@ -2,10 +2,10 @@
 import argparse
 from pathlib import Path
 
-import cv2
 import numpy as np
 
-from examples.depth_visualization import save_ply
+from examples.depth_visualization import load_metric_pair, save_ply
+from stereo_calib.utils.depth_surface import depth_surface, write_mesh_ply
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 
@@ -14,16 +14,16 @@ def main():
     parser.add_argument("--results", type=Path, default=Path("runs/calib"))
     parser.add_argument("--pair", default="00")
     parser.add_argument("--max-depth", type=float, default=3.0, help="far limit in metres")
+    parser.add_argument("--mesh", action="store_true", help="also export a triangle surface in metres")
+    parser.add_argument("--mesh-step", type=int, default=8, help="mesh sample spacing in image pixels")
+    parser.add_argument("--max-edge", type=float, default=0.12, help="longest triangle edge in metres")
     args = parser.parse_args()
     root, pair = args.results, args.pair
     calib = load_stereo_calibration(root / "calibration_results.json")
-    z = cv2.imread(str(root / "raw_depth_map" / f"{pair}.tiff"), cv2.IMREAD_UNCHANGED)
-    stereo = cv2.imread(str(root / "stereo_rectified" / f"{pair}.png"))
-    if z is None or stereo is None:
-        parser.error(f"Missing depth TIFF or rectified PNG for pair {pair} in {root}")
-    w, h = calib.image_size
-    if z.shape != (h, w) or stereo.shape[:2] != (h, 2 * w):
-        parser.error("Depth and rectified image dimensions must match the calibration.")
+    try:
+        left, z = load_metric_pair(root, pair, calib.image_size)
+    except (FileNotFoundError, ValueError) as exc:
+        parser.error(str(exc))
     v, u = np.where(np.isfinite(z) & (z > 0) & (z < args.max_depth))
     if not v.size:
         parser.error("No valid depth in range.")
@@ -31,7 +31,16 @@ def main():
     x = (u - projection[0, 2]) * depth / projection[0, 0]
     y = (v - projection[1, 2]) * depth / projection[1, 1]
     output = root / f"cloud_{pair}.ply"
-    save_ply(output, np.column_stack((x, y, depth)), stereo[v, u])
+    if args.mesh:
+        try:
+            xyz, rgb, faces = depth_surface(z, left, projection, step=args.mesh_step,
+                                            max_depth_m=args.max_depth, max_edge_m=args.max_edge)
+            mesh = root / f"surface_{pair}.ply"
+            write_mesh_ply(mesh, xyz, rgb, faces)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(f"{mesh}: {len(faces)} triangles (metres)")
+    save_ply(output, np.column_stack((x, y, depth)), left[v, u])
     print(f"{output}: {len(depth)} points (metres)")
 
 

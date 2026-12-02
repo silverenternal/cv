@@ -1,23 +1,33 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('capture', 'calibrate', 'cloud', 'infer', 'measure')] [string]$Task,
+    [ValidateSet('demo', 'capture', 'calibrate', 'cloud', 'infer', 'measure')] [string]$Task,
     [ValidateRange(0, 255)] [int]$Camera = 0,
     [string]$Data = 'stereo-calib/runs/board',
     [string]$Results = 'stereo-calib/runs/calib',
     [string]$Pair = '00',
     [double]$MaxDepth = 3,
+    [switch]$Mesh,
+    [string]$Manifest,
+    [switch]$Synthetic,
     [string]$Calib,
     [string]$Left,
     [string]$Right,
-    [string]$OutDir = 'stereo-calib/runs/las2',
-    [ValidateSet('auto', 'cpu', 'cuda')] [string]$Device = 'auto'
+    [string]$OutDir,
+    [ValidateSet('auto', 'cpu', 'cuda')] [string]$Device = 'cpu'
 )
 $ErrorActionPreference = 'Stop'
 # Resolve relative paths from the repository root for every task.
+$priorOpenCL = $env:OPENCV_OPENCL_RUNTIME
+$priorUtf8 = $env:PYTHONUTF8
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    if ($Task -eq 'demo') {
+        Write-Output (Get-Item -LiteralPath 'docs/demo/index.html').FullName
+        return
+    }
     $env:PYTHONUTF8 = '1'
+    $env:OPENCV_OPENCL_RUNTIME = 'disabled'
     $python = Join-Path $PSScriptRoot '.venv-windows/Scripts/python.exe'
     if (-not (Test-Path -LiteralPath $python)) { throw 'Run .\setup.ps1 first.' }
     $dataPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Data)
@@ -25,11 +35,15 @@ try {
     switch ($Task) {
         'capture'   { $callArgs = @('-m', 'examples.capture_stereo', '--device', "$Camera", '--out', $dataPath) }
         'calibrate' { $callArgs = @('-m', 'examples.perform_calibration', '--data-path', $dataPath, '--output-path', $resultPath) }
-        'cloud'     { $callArgs = @('-m', 'examples.export_metric_cloud', '--results', $resultPath, '--pair', $Pair, '--max-depth', $MaxDepth.ToString([CultureInfo]::InvariantCulture)) }
+        'cloud' {
+            $callArgs = @('-m', 'examples.export_metric_cloud', '--results', $resultPath, '--pair', $Pair, '--max-depth', $MaxDepth.ToString([CultureInfo]::InvariantCulture))
+            if ($Mesh) { $callArgs += '--mesh' }
+        }
         'infer' {
             if ([bool]$Left -ne [bool]$Right) { throw 'Supply both -Left and -Right for offline inference.' }
             if (-not $Calib) { $Calib = Join-Path $resultPath 'calibration_results.json' }
             $calibFile = (Get-Item -LiteralPath $Calib).FullName
+            if (-not $OutDir) { $OutDir = 'stereo-calib/runs/las2' }
             $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
             $callArgs = @('-m', 'examples.run_lite_stereo_rocm', '--device', $Device, '--no-compile', '--calib', $calibFile, '--out-dir', $output)
             if ($Left) {
@@ -38,9 +52,25 @@ try {
                 $callArgs += @('--camera', "$Camera")
             }
         }
-        'measure' { $callArgs = @((Join-Path $PSScriptRoot 'scripts/check_measurement.py')) }
+        'measure' {
+            if ($Synthetic -and ($Manifest -or $Calib)) { throw 'Use -Synthetic alone, or supply -Manifest and -Calib.' }
+            if (([bool]$Manifest) -ne ([bool]$Calib)) { throw 'Supply -Manifest and -Calib together.' }
+            if ($Synthetic -or $Manifest) {
+                if (-not $OutDir) { $OutDir = 'stereo-calib/runs/measurement' }
+                $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+                $callArgs = @((Join-Path $PSScriptRoot 'scripts/measurement.py'), '--output', $output)
+                if ($Synthetic) { $callArgs += '--demo' }
+                else { $callArgs += @('--manifest', (Get-Item -LiteralPath $Manifest).FullName, '--calib', (Get-Item -LiteralPath $Calib).FullName) }
+            } else {
+                $callArgs = @((Join-Path $PSScriptRoot 'scripts/check_measurement.py'))
+            }
+        }
     }
     Set-Location -LiteralPath (Join-Path $PSScriptRoot 'stereo-calib')
     & $python @callArgs
     if ($LASTEXITCODE -ne 0) { throw "$Task exited with code $LASTEXITCODE" }
-} finally { Pop-Location }
+} finally {
+    $env:OPENCV_OPENCL_RUNTIME = $priorOpenCL
+    $env:PYTHONUTF8 = $priorUtf8
+    Pop-Location
+}

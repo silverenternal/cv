@@ -46,7 +46,7 @@ while IFS=$'\t' read -r dir url revision; do
             fi
             mkdir -p -- "$(dirname -- "$dest")"
             cp -- "$src" "$dest"
-        done < <(find "experiments/$dir" -type f -print0)
+        done < <(find "experiments/$dir" -type d -name '__pycache__' -prune -o -type f -print0)
     fi
 done < upstreams.tsv
 [[ $found == true ]] || die "Unknown component: ${1:-}"

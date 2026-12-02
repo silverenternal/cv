@@ -11,7 +11,7 @@ yolo_smoke_test.py — 最小 YOLO smoke test。
     4. 推理, 在每个检测框上打印 class + confidence
 
 运行:
-    .venv/bin/python -m examples.yolo_smoke_test
+    python -m examples.yolo_smoke_test
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ def main() -> int:
         from ultralytics import YOLO  # type: ignore
 
         model = YOLO(MODEL_NAME)  # 首次会下载
-        results = model(img, verbose=False)
+        results = model(img, device="cpu", verbose=False)
         print(f"[ok]   ultralytics 加载完成, 推理成功, 检测到 {len(results[0].boxes)} 个目标")
 
         if len(results[0].boxes) == 0:

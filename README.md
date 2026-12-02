@@ -1,6 +1,19 @@
 # 双目视觉实验
 
-用一台左右拼接输出的 USB 双目相机完成四个实验：标定相机，把视差恢复成有物理尺度的三维点云，用深度学习模型估计视差，以及测量键盘外壳的长宽。Windows 原生运行入口见下方「Windows 10 / 11」。**标定、OpenCV 点云重建和已有测量结果的复核都可以在 CPU 上完成，无需下载权重。** 运行神经网络时，按下表下载对应模型即可。
+**无相机演示**　下载仓库后双击 `docs/demo/index.html`。页面随附真实标定角点、带三角面的点云、已保存的键盘深度输出和逐帧测量记录，离线即可操作，无需 Python、权重或相机。Windows 也可用 `.\run.ps1 demo` 显示文件路径。[下载项目 ZIP](https://github.com/silverenternal/cv/archive/refs/heads/main.zip) · [演示文件](docs/demo/index.html) · [数据来源及单位](docs/demo/data-sources.md)
+
+![标定、表面重建、归档深度和尺寸测量的交互演示预览](docs/demo/preview.jpg)
+
+| 在演示中操作 | 可以检查什么 |
+| --- | --- |
+| 切换原始图与校正图，选取同一 ChArUco 角点 | 比较左右目纵向错位，分别读取角点误差与整组标定 RMS |
+| 旋转点云、切换三角面、下载 PLY | 检查板面、前后景深度与缺失区域，导出带真实尺度的表面 |
+| 在已归档的 LAS2-S 视差和深度图上移动探针 | 对照同一位置的像素视差与毫米深度，无需运行模型 |
+| 对照键盘边缘、逐帧曲线与合成矩形的真值 | 查看重复性、尺度偏差与新测量流程的几何误差 |
+
+**黑屏排查。** 历史内核日志记录到 PCIe 链路掉线，随后显卡从总线消失。安装器原先会在环境检查中做 GPU 压测，现已移除。标定安装与几何演示使用 CPU；本次更新没有运行模型推理。硬件故障的触发原因仍待验证。[故障时间线、修复与验证边界](docs/黑屏排查.md)
+
+## 运行模型时所需的文件
 
 | 实验用途 | 要下载的文件与来源 | 本地位置（相对仓库根目录） |
 | --- | --- | --- |
@@ -25,9 +38,19 @@ cd cv
 | 环节 | 在仓库根目录执行 | 输入与输出 |
 | --- | --- | --- |
 | ① 采集与标定 | `.\run.ps1 capture -Camera 0`，采集后运行 `.\run.ps1 calibrate` | DirectShow 使用数字相机索引。按 `s` 保存、`q` 退出。左右图写入 `stereo-calib/runs/board/`，标定结果写入 `stereo-calib/runs/calib/` |
-| ② 三维点云 | `.\run.ps1 cloud -Pair 00` | 读取该次标定的深度 TIFF 和校正图，生成 `stereo-calib/runs/calib/cloud_00.ply`，单位为米。默认保留 3 m 内的点，可用 `-MaxDepth` 调整 |
+| ② 三维点云 | `.\run.ps1 cloud -Pair 00 -Mesh` | 读取该次标定的深度 TIFF 和校正图，生成 `stereo-calib/runs/calib/cloud_00.ply`，及 `surface_00.ply` 三角网格，单位为米。默认保留 3 m 内的点，可用 `-MaxDepth` 调整 |
 | ③ 深度学习 | 首先按下方说明安装推理依赖，再运行 `.\run.ps1 infer -Camera 0` 或离线命令 | 在线预览按 `q` 退出。视差和毫米深度保存在 `stereo-calib/runs/las2/` |
 | ④ 精度复核 | `.\run.ps1 measure` | 读取随库归档的九帧测量数据，打印长宽、换算宽度范围和样本标准差 |
+
+**没有双目相机时**，双击 `docs/demo/index.html` 即可操作全部四个面板。若还想在 Windows 上实际生成一份标定结果、三角网格和尺寸报告，先运行 `.\setup.ps1`，然后在仓库根目录执行以下命令。前三条使用合成标定板，第四条显示归档演示路径，最后一条重放实拍标定板的角点。再次运行测量时请换一个输出目录。
+
+```powershell
+.\.venv-windows\Scripts\python.exe tests/make_board_pairs.py runs/board-demo
+.\run.ps1 calibrate -Data runs/board-demo -Results runs/calib-demo
+.\run.ps1 cloud -Results runs/calib-demo -Pair 00 -Mesh
+.\run.ps1 demo
+.\run.ps1 measure -Manifest samples/board/observations.json -Calib samples/keyboard/calibration_results.json -OutDir runs/board-review
+```
 
 **推理环境。** 默认推理方案使用 CPU。运行 `.\setup.ps1 -Inference CPU` 会安装匹配的 PyTorch、torchvision、timm，并下载 LAS2-S 权重。配有 NVIDIA 显卡及兼容驱动的机器可改用 `.\setup.ps1 -Inference CUDA`（CUDA 12.8 wheel）。Windows 上的 AMD 或 Intel 显卡可使用 CPU 路径。项目的 ROCm / MIGraphX 安装脚本用于 Linux。[PyTorch 对应版本与安装源](https://pytorch.org/get-started/previous-versions/)
 
@@ -40,18 +63,18 @@ $right = Join-Path .\stereo-calib\runs\board\right $left.Name
 
 已有左右图时可跳过采集，直接指定 `-Left`、`-Right` 和该相机的 `-Calib` JSON。图片分辨率必须与标定一致。使用自己的标定数据集时，`calibrate -Data 路径 -Results 路径` 与 `cloud -Results 路径` 可以读写其他目录。若相机索引 0 是笔记本内置相机，可尝试 `-Camera 1`；采集需要相机支持 2560 × 720 左右拼接 MJPEG，并在 Windows 隐私设置中允许桌面应用访问相机。
 
-**验证范围。** GitHub 的 Windows x64 运行器已从空环境完成依赖安装和 LAS2-S 权重下载，并用合成双目图跑通标定、PLY 导出、CPU 离线推理和归档测量复核。USB 相机的 DirectShow 采集和 NVIDIA CUDA 推理仍需对应硬件验证。[Windows 验证记录](https://github.com/silverenternal/cv/actions/runs/46423591909)
+**历史验证。** 11 月 30 日，GitHub 的 Windows x64 运行器已从空环境完成依赖安装和 LAS2-S 权重下载，并用合成双目图跑通标定、PLY 导出、CPU 离线推理和归档测量复核。USB 相机的 DirectShow 采集和 NVIDIA CUDA 推理仍需对应硬件验证。[Windows 验证记录](https://github.com/silverenternal/cv/actions/runs/46423591909)
 
 ## Linux 环境
 
-安装 Git、Bash、Python 3.12 和 uv。以下四节中的 Bash 命令从仓库根目录执行，括号内的 `cd` 仅影响该命令组。Windows 用户使用上表的 PowerShell 入口，各环节的数据格式、输出和测量原理相同。[上游版本清单](upstreams.tsv) · [本地补丁](patches/)
+安装 Git、Bash、Python 3.12 和 uv。基础安装使用专用环境 `.venv-stereo`，避开旧环境中不同 OpenCV 发行包共享同一个 `cv2` 目录的问题。以下四节中的 Bash 命令从仓库根目录执行，括号内的 `cd` 仅影响该命令组。Windows 用户使用上表的 PowerShell 入口，各环节的数据格式、输出和测量原理相同。[上游版本清单](upstreams.tsv) · [本地补丁](patches/)
 
 ```bash
 git clone https://github.com/silverenternal/cv.git
 cd cv
 bash prepare.sh stereo-calib
 bash setup.sh --calib
-source .venv/bin/activate
+source .venv-stereo/bin/activate
 ```
 
 ## 1. 标定：从同步左右图求内参、基线和校正矩阵
@@ -70,15 +93,15 @@ source .venv/bin/activate
 
 ## 2. 点云与三维模型：从米制深度导出 PLY
 
-第 1 步已对校正图运行 SGBM 匹配和 WLS 滤波。OpenCV 的原始定点视差除以 16 后单位为像素，标定程序用矩阵 `Q` 将其反投影，并把深度 **Z（米）** 存为 `raw_depth_map/00.tiff`。`disparity_map/00.png` 是映射到 0–255 的预览图；当前 `examples.depth_visualization` 的命令行入口会把这张 8 位图当像素视差。要保留尺度，请用下面的 TIFF 路径。
+第 1 步已对校正图运行 SGBM 匹配和 WLS 滤波。OpenCV 的原始定点视差除以 16 后单位为像素，标定程序用矩阵 `Q` 将其反投影，并把深度 **Z（米）** 存为 `raw_depth_map/00.tiff`。`disparity_map/00.png` 是映射到 0–255 的预览图。点云导出与 `examples.depth_visualization` 都从浮点 TIFF 读取米制深度，并检查分辨率。
 
 以下命令取第 00 对图，以校正左目的投影矩阵把每个有效深度像素还原成 XYZ，并用对应左图灰度为点着色。示例只保留相机前方 3 m 内的点，可按实验距离调整。
 
 ```bash
-(cd stereo-calib && python -m examples.export_metric_cloud --results runs/calib --pair 00 --max-depth 3)
+(cd stereo-calib && python -m examples.export_metric_cloud --results runs/calib --pair 00 --max-depth 3 --mesh)
 ```
 
-用 MeshLab 或 CloudCompare 打开 `stereo-calib/runs/calib/cloud_00.ply`，检查板面是否平整、前后层次和尺度是否合理。若需要 **STL 三角网格**，先裁出目标并去除离群点，估计并统一法线朝向，再用 Ball Pivoting 或 Poisson 重建表面，检查孔洞和跨空隙的面片后导出 STL。下游软件若按毫米读取 STL，导出前将坐标乘以 1000。单个视角只观测到朝向相机的表面。[Open3D 表面重建示例](https://www.open3d.org/docs/release/tutorial/geometry/surface_reconstruction.html)
+用 MeshLab 或 CloudCompare 打开 `stereo-calib/runs/calib/cloud_00.ply`，检查板面是否平整、前后层次和尺度是否合理。若需要 **STL 文件**，可将同一目录下的 `surface_00.ply` 三角网格按需裁切、检查后转换格式。若要重新估计表面，先裁出目标并去除离群点，估计并统一法线朝向，再用 Ball Pivoting 或 Poisson 重建表面，检查孔洞和跨空隙的面片后导出 STL。下游软件若按毫米读取 STL，导出前将坐标乘以 1000。单个视角只观测到朝向相机的表面。[Open3D 表面重建示例](https://www.open3d.org/docs/release/tutorial/geometry/surface_reconstruction.html)
 
 ## 3. 深度学习推理：从图像对得到视差和毫米深度
 
@@ -89,14 +112,13 @@ source .venv/bin/activate
 ```bash
 bash prepare.sh LiteAnyStereo
 bash setup.sh --torch
-uv pip install --python .venv/bin/python 'timm==1.0.30' huggingface-hub
+uv pip install --python .venv-stereo/bin/python 'timm==1.0.30' huggingface-hub
 python LiteAnyStereo/download_checkpoint.py \
   --repo_id tomtomtommi/LiteAnyStereoV2 --files LAS2_S.pth \
   --dest_dir LiteAnyStereo/checkpoints
-python -c 'import torch; print("HIP", torch.version.hip, "GPU 可用", torch.cuda.is_available())'
 ```
 
-确认输出有 HIP 版本且 GPU 可用。下面直接取第 1 步采集的一对原始照片。脚本根据**同一次标定**做校正，预测像素视差 `d`，再用 `Z = f × B / d` 计算深度。其中 `f` 是推理分辨率下的校正焦距（px），`B` 是基线（mm）。换成物体照片时，两张图也须来自同一时刻、同一相机和相同分辨率。
+在已独立验证稳定的 ROCm 主机上显式选择 `--device rocm`。下面直接取第 1 步采集的一对原始照片。脚本根据**同一次标定**做校正，预测像素视差 `d`，再用 `Z = f × B / d` 计算深度。其中 `f` 是推理分辨率下的校正焦距（px），`B` 是基线（mm）。换成物体照片时，两张图也须来自同一时刻、同一相机和相同分辨率。
 
 ```bash
 left=$(find stereo-calib/runs/board/left -name '*.png' -print -quit)
@@ -104,14 +126,14 @@ python stereo-calib/examples/run_lite_stereo_rocm.py \
   --left "$left" --right "stereo-calib/runs/board/right/${left##*/}" \
   --calib stereo-calib/runs/calib/calibration_results.json \
   --checkpoint LiteAnyStereo/checkpoints/LAS2_S.pth \
-  --out-dir stereo-calib/runs/las2 --no-compile --no-display
+  --out-dir stereo-calib/runs/las2 --device rocm --no-compile --no-display
 ```
 
 查看 `runs/las2/rectified_left.png`、`disparity.png` 和 `depth.png` 可检查匹配质量。定量计算读取 **`disparity_px.npy`（px）和 `depth_mm.npy`（mm）**。实时预览时，将左右图参数换为 `--camera /dev/video0` 并移除 `--no-display`。该 S 型权重要求 `--max-disp 192`。[推理脚本](experiments/stereo-calib/examples/run_lite_stereo_rocm.py)
 
 ### 其他模型分别用在哪里
 
-- **FoundationStereo** 用于对照另一种双目视差估计。运行 `bash prepare.sh FoundationStereo`，按表格放好权重及同版配置。在上面的 ROCm 环境中安装 `uv pip install omegaconf einops scipy pandas trimesh imageio joblib open3d`，然后运行 `python FoundationStereo/smoke_test.py`。默认输入为上游自带的校正左右图，输出为 `FoundationStereo/output_smoke/smoke_disp.npy` 和 `smoke_disp_vis.png`。[上游模型说明](https://github.com/NVlabs/FoundationStereo) · [本项目推理入口](experiments/FoundationStereo/smoke_test.py)
+- **FoundationStereo** 用于对照另一种双目视差估计。运行 `bash prepare.sh FoundationStereo`，按表格放好权重及同版配置。在上面的 ROCm 环境中安装 `uv pip install omegaconf einops scipy pandas trimesh imageio joblib open3d`，然后运行 `python FoundationStereo/smoke_test.py --device gpu`。默认输入为上游自带的校正左右图，输出为 `FoundationStereo/output_smoke/smoke_disp.npy` 和 `smoke_disp_vis.png`。[上游模型说明](https://github.com/NVlabs/FoundationStereo) · [本项目推理入口](experiments/FoundationStereo/smoke_test.py)
 - **Depth Anything V2 Small** 从左图估计相对深度，再以 SGBM 有效区域估计尺度，补充低纹理区域。按表格保存 ONNX 文件，安装 `uv pip install onnxruntime` 后运行 `(cd stereo-calib && python -m examples.mono_depth_fusion --onnx models/depth_anything_v2_small.onnx --calib runs/calib/calibration_results.json)`。此示例使用 ONNX Runtime 的 CPU 后端，需接相机。[融合脚本](experiments/stereo-calib/examples/mono_depth_fusion.py)
 - **YOLOv8n** 标出目标框，双目几何提供框内距离。下载表中 PT 文件，安装 `uv pip install ultralytics` 后运行 `(cd stereo-calib && python -m examples.yolo_stereo_distance --mode ultralytics --yolo yolov8n.pt --calib runs/calib/calibration_results.json)`。输出是框内目标距离的估计。键盘外壳长宽的测量方法见下一节。[目标测距脚本](experiments/stereo-calib/examples/yolo_stereo_distance.py)
 
@@ -119,7 +141,19 @@ python stereo-calib/examples/run_lite_stereo_rocm.py \
 
 ## 4. 精度测量：用键盘外壳检查毫米尺度
 
-**怎么测。** 固定相机和键盘，让左右两目都看全外壳，连拍同步图像。报告先在平放组比较点云外接矩形、平面投影与边线拟合。最终的立放组使用 9 对图：左右目各取逐像素中位图，沿外壳正面四条直边定位亚像素边缘，排除圆角和背部凸条。固定相机标定参数，把同一个三维矩形投影回左右图，通过最小二乘拟合它的姿态与边长。再对九对图逐帧拟合，检验重复性。[测量报告及轮廓图](docs/双目相机测量苹果键盘长宽-实验报告.docx)
+**运行新测量。** 下列命令生成有真值的双目矩形，读取模拟的检测框，在框内拟合外壳直边，再将同一个三维矩形投影回两目图像。输出目录含每帧的左右叠加图和 `report.json`，可查通过帧、拒绝原因和重投影残差。目录名须选用尚未创建的路径。
+
+```bash
+python scripts/measurement.py --demo --output runs/measurement-demo
+# 换成自己的左右图、标定文件和已保存的检测或四角标注
+python scripts/measurement.py --manifest frames.json --calib calibration_results.json --output runs/my-measurement
+```
+
+Windows 可以运行 `.\run.ps1 measure -Synthetic -OutDir runs/measurement-demo`。有已保存的 YOLO 结果时，用检测框限定搜索区域，最终边长由两目轮廓与相机几何决定。输入坐标、框格式和质量筛选见[离线测量说明](docs/measurement.md)。
+
+**真实数据复核。** 固定四个 ChArUco 角点的 28 对实拍记录中，26 对通过质量检查，估计中位数为 **174.77 × 99.61 mm**（板面参照 175 × 100 mm）。用默认门槛重测真实键盘时，九帧自动轮廓全部被拒绝，报告保留诊断原因。合成和板面结果均不足以证明实物键盘达到 1 mm 绝对精度。[可重放的板面角点](samples/board/observations.json)
+
+**历史键盘实验。** 固定相机和键盘，让左右两目都看全外壳，连拍同步图像。报告先在平放组比较点云外接矩形、平面投影与边线拟合。最终的立放组使用 9 对图：左右目各取逐像素中位图，沿外壳正面四条直边定位亚像素边缘，排除圆角和背部凸条。固定相机标定参数，把同一个三维矩形投影回左右图，通过最小二乘拟合它的姿态与边长。再对九对图逐帧拟合，检验重复性。[测量报告及轮廓图](docs/双目相机测量苹果键盘长宽-实验报告.docx)
 
 | 立放组指标 | 结果 | 如何解读 |
 | --- | --- | --- |

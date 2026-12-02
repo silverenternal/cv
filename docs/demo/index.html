@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>双目视觉实验台</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="data.js"></script>
+  <script defer src="demo.js"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="wrap mast-inner">
+    <div class="mast-title">
+      <svg class="mark" aria-hidden="true" viewBox="0 0 46 32"><path d="M2 8V2h14m14 0h14v6M2 24v6h14m14 0h14v-6"/><circle cx="14" cy="16" r="6"/><circle cx="32" cy="16" r="6"/><path d="M20 16h6"/></svg>
+      <h1>双目视觉实验台</h1>
+    </div>
+    <a href="../../README.md">项目说明 <span aria-hidden="true">↗</span></a>
+  </div>
+</header>
+<main class="wrap">
+  <nav aria-label="实验环节">
+    <div class="stages" role="tablist" aria-label="选择实验环节">
+      <button id="tab-calibration" role="tab" aria-selected="true" aria-controls="calibration">双目标定</button>
+      <button id="tab-cloud" role="tab" aria-selected="false" aria-controls="cloud" tabindex="-1">点云与模型</button>
+      <button id="tab-inference" role="tab" aria-selected="false" aria-controls="inference" tabindex="-1">深度学习推理</button>
+      <button id="tab-measurement" role="tab" aria-selected="false" aria-controls="measurement" tabindex="-1">尺寸与精度</button>
+    </div>
+  </nav>
+  <noscript><p class="notice">请启用 JavaScript 以查看本地数据与交互图像。</p></noscript>
+  <p class="notice" id="data-error" role="alert" hidden>演示数据加载失败。请将整个 docs/demo 目录解压到同一位置，再打开 index.html。</p>
+
+  <section id="calibration" role="tabpanel" aria-labelledby="tab-calibration">
+    <h2>同一个角点，在左右图中相差多少行？</h2>
+    <p class="lead">对比校正前后的同名角点，水平虚线标出左目角点所在的图像行。</p>
+    <div class="layout">
+      <div class="panel">
+        <div class="toolbar"><h3>同步图像对</h3><fieldset class="seg"><legend class="sr">校正状态</legend><label><input type="radio" name="calib-mode" value="raw">校正前</label><label><input type="radio" name="calib-mode" value="rectified" checked>校正后</label></fieldset></div>
+        <div class="pair dark">
+          <figure><div class="image-plane"><img id="cal-left" alt="左目中的标定板"><svg id="cal-mark-left" class="overlay" aria-hidden="true"></svg></div><figcaption>左目 <small>L</small></figcaption></figure>
+          <figure><div class="image-plane"><img id="cal-right" alt="右目中的标定板"><svg id="cal-mark-right" class="overlay" aria-hidden="true"></svg></div><figcaption>右目 <small>R</small></figcaption></figure>
+        </div>
+        <div class="controls"><label for="corner">角点 ID</label><select id="corner"></select><span id="corner-coordinate" class="mono"></span></div>
+        <p class="source" id="cal-source"></p>
+      </div>
+      <aside class="panel readout"><h3>校正读数</h3><dl>
+        <div class="metric"><dt>所选角点纵向偏差 |Δy|</dt><dd><output id="cal-vertical">—</output> <small>px</small></dd></div>
+        <div><dt>相机基线</dt><dd><output id="cal-base">—</output> <small>mm</small></dd></div>
+        <div><dt>标定重投影 RMS</dt><dd><output id="cal-rms">—</output> <small>px</small></dd></div>
+      </dl><p>理想校正使同名点落在同一行。换一个角点，可以检查图像其他位置的残余偏差。</p></aside>
+    </div>
+  </section>
+
+  <section id="cloud" role="tabpanel" aria-labelledby="tab-cloud" hidden>
+    <h2>从深度恢复可旋转的三维表面</h2>
+    <p class="lead">改变视角观察前后层次，切换网格可检查相邻采样点组成的三角面。</p>
+    <div class="layout">
+      <div class="panel">
+        <div class="toolbar"><h3>几何投影</h3><fieldset class="seg"><legend class="sr">几何显示方式</legend><label><input type="radio" name="cloud-mode" value="points" checked>点云</label><label><input type="radio" name="cloud-mode" value="faces">三角网格</label></fieldset></div>
+        <div class="cloud-plane dark"><svg id="cloud-svg" viewBox="0 0 660 360" role="img" aria-label="采样点云的正交投影，滑动下方控件改变视角"></svg></div>
+        <div class="controls sliders"><label for="cloud-color">着色 <select id="cloud-color"><option value="depth">相机深度</option><option value="rgb">左目纹理</option></select></label><label>方位角 <input id="azimuth" type="range" min="-180" max="180" value="16" step="2"><output for="azimuth" id="azimuth-value">16°</output></label><label>俯仰角 <input id="elevation" type="range" min="-80" max="80" value="-8" step="2"><output for="elevation" id="elevation-value">−8°</output></label><button id="front" type="button">正视图</button></div>
+        <p class="source" id="cloud-source"></p>
+      </div>
+      <aside class="panel readout"><h3>重建读数</h3><dl>
+        <div class="metric"><dt>采样点数</dt><dd id="cloud-count">—</dd></div>
+        <div><dt>三角面数</dt><dd id="face-count">—</dd></div>
+        <div><dt>原相机深度范围</dt><dd class="compact"><output id="cloud-range">—</output> <small>m</small></dd></div>
+      </dl><div class="scale" id="cloud-key"><span>近</span><b></b><span>远</span></div><p id="cloud-style-note"></p><a id="cloud-download" hidden download>下载采样 PLY ↧</a></aside>
+    </div>
+  </section>
+
+  <section id="inference" role="tabpanel" aria-labelledby="tab-inference" hidden>
+    <h2>同一处像素的视差与深度</h2>
+    <p class="lead">在已保存的模型输出中选取采样位置，查看像素视差与对应的毫米深度。</p>
+    <div class="layout">
+      <div class="panel">
+        <div class="toolbar"><h3 id="model-name">模型输出</h3><fieldset class="seg"><legend class="sr">输出图层</legend><label><input type="radio" name="map-mode" value="disparity">视差图</label><label><input type="radio" name="map-mode" value="depth" checked>深度图</label></fieldset></div>
+        <div class="pair dark" id="infer-pair">
+          <figure id="input-figure"><div class="image-plane probe"><img id="infer-input" alt="模型的左目校正输入"><svg class="overlay target" aria-hidden="true"></svg></div><figcaption>校正左图</figcaption></figure>
+          <figure><div class="image-plane probe"><img id="infer-map" alt="与左目输入对应的归档输出图"><svg class="overlay target" aria-hidden="true"></svg></div><figcaption id="map-caption">深度图</figcaption></figure>
+        </div>
+        <div class="controls sliders"><label>采样列 <input type="range" id="probe-x" min="1" max="1" value="1"><output id="x-value" for="probe-x"></output></label><label>采样行 <input type="range" id="probe-y" min="1" max="1" value="1"><output id="y-value" for="probe-y"></output></label></div>
+        <div class="map-key"><span id="map-min"></span><span class="turbo-scale" aria-hidden="true"></span><span id="map-max"></span></div><p class="source" id="infer-source"></p>
+      </div>
+      <aside class="panel readout"><h3>采样读数</h3><dl>
+        <div class="metric"><dt>深度 Z</dt><dd><output id="probe-depth">—</output> <small>mm</small></dd></div>
+        <div><dt>视差 d</dt><dd><output id="probe-disp">—</output> <small>px</small></dd></div>
+        <div><dt>展示窗口尺寸</dt><dd class="compact" id="infer-size">—</dd></div>
+      </dl><p>点击图像或移动滑块可选择最近的采样位置。同一标定下，视差越大通常离相机越近。空值表示此位置没有有效读数。</p></aside>
+    </div>
+  </section>
+
+  <section id="measurement" role="tabpanel" aria-labelledby="tab-measurement" hidden>
+    <h2>键盘边界、尺寸与九帧重复性</h2>
+    <p class="lead">沿外壳的直边拟合矩形，观察同组采集的逐帧变化，以及采用参照长边后发生的尺度变化。</p>
+    <div class="layout">
+      <div class="panel">
+        <div class="toolbar"><h3>双目边缘拟合</h3><a href="../双目相机测量苹果键盘长宽-实验报告.docx">实验报告 ↗</a></div>
+        <figure class="measure-plane dark"><img id="measure-overlay" alt="历史报告中的左右目键盘外壳边界与拟合轮廓" loading="lazy"></figure>
+        <div class="toolbar chart-tools"><h3>逐帧尺寸</h3><label class="sr" for="measure-series">统计量</label><select id="measure-series"><option value="scaled">参照长边换算的宽度</option><option value="length">直接测得的长边</option><option value="width">直接测得的短边</option></select></div>
+        <div class="chart"><svg id="frame-chart" viewBox="0 0 620 154" role="img" aria-label="各帧尺寸折线，数值单位为毫米"></svg></div>
+        <div class="controls"><label for="measure-frame">读取帧</label><select id="measure-frame"></select><output class="mono" id="frame-result"></output></div>
+        <p class="source" id="measure-source"></p>
+      </div>
+      <aside class="panel readout"><h3>中位图与重复性</h3><dl>
+        <div class="metric"><dt>直接拟合的长 × 宽</dt><dd class="compact"><output id="measure-size">—</output> <small>mm</small></dd></div>
+        <div><dt>边缘拟合 RMS</dt><dd><output id="measure-rms">—</output> <small>px</small></dd></div>
+        <div><dt>所选统计量的帧间样本标准差</dt><dd><output id="measure-sd">—</output> <small>mm</small></dd></div>
+      </dl><p id="scale-note"></p><p>帧间离散程度描述重复性。绝对误差需要独立量具测得相同边界。</p><a href="../measurement.md">离线几何测量与质量检查 ↗</a></aside>
+    </div>
+    <article class="panel validation" id="validation" hidden>
+      <div class="toolbar"><h3>几何测量验证</h3><fieldset class="seg"><legend class="sr">验证来源</legend><label><input type="radio" name="validation-mode" value="board" checked>实拍标定板</label><label><input type="radio" name="validation-mode" value="synthetic">合成真值</label></fieldset></div>
+      <div class="validation-body board-check" id="board-check" hidden>
+        <div><h4>逐帧质量检查</h4><p>绿色帧通过筛选，带 × 的橙色帧被拒绝。选择帧号可查看联合重投影残差。</p>
+          <div id="board-frame-list" class="board-frames" role="group" aria-label="选择标定板观测帧"></div>
+          <div class="frame-report" aria-live="polite"><strong id="board-frame-status"></strong><span id="board-frame-id" class="mono"></span><p id="board-frame-reason"></p></div>
+        </div>
+        <div><h4>同一块标定板的几何一致性</h4><p>在两目均检测到四个指定角点的帧中，按 25 mm 方格取 7 × 4 格矩形。同一块板参与了相机标定，这组结果衡量同一尺度下的内部几何一致性。</p>
+          <table><caption class="sr">实拍标定板尺寸，单位为毫米</caption><thead><tr><th scope="col">毫米</th><th scope="col">长</th><th scope="col">宽</th></tr></thead><tbody><tr><th scope="row">板面参照</th><td id="board-truth-l"></td><td id="board-truth-w"></td></tr><tr><th scope="row">通过帧中位数</th><td id="board-med-l"></td><td id="board-med-w"></td></tr><tr><th scope="row">逐帧平均绝对偏差</th><td id="board-mae-l"></td><td id="board-mae-w"></td></tr></tbody></table>
+          <p id="board-count"></p><a href="../../samples/board/observations.json">检查原始角点坐标 ↗</a>
+        </div>
+      </div>
+      <div id="synthetic-check" class="validation-body" hidden><img id="validation-overlay" alt="合成样本左右视图的候选区域与几何拟合" loading="lazy"><div><h4>离线检测框与立体几何</h4><p>用尺寸已知的合成矩形检查测量程序，读取保存的候选框，并从左右视图对应点估计边长。</p>
+      <table><caption class="sr">合成矩形尺寸对照，单位为毫米</caption><thead><tr><th scope="col">毫米</th><th scope="col">长</th><th scope="col">宽</th></tr></thead><tbody><tr><th scope="row">真值</th><td id="valid-truth-l"></td><td id="valid-truth-w"></td></tr><tr><th scope="row">估计</th><td id="valid-est-l"></td><td id="valid-est-w"></td></tr><tr><th scope="row">有符号偏差</th><td id="valid-err-l"></td><td id="valid-err-w"></td></tr></tbody></table>
+      <p id="valid-frames"></p></div></div>
+    </article>
+  </section>
+</main>
+</body>
+</html>

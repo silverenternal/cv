@@ -1,0 +1,11 @@
+{
+  "coordinate_space": "raw_pixels",
+  "note": "Coarse manual annotations of the four inferred front-shell corners on the original 00_sbs.png upright pair, 2026-11-28. Each half is 1280 x 720. Clockwise from top left. This record is intended to exercise rejection and residual diagnostics.",
+  "frames": [
+    {
+      "id": "upright_00_manual_shell",
+      "left": {"corners_px": [[467,369], [1219,380], [1228,697], [454,698]]},
+      "right": {"corners_px": [[293,360], [1069,375], [1074,702], [274,683]]}
+    }
+  ]
+}

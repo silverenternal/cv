@@ -15,10 +15,10 @@ yolo_stereo_distance.py — YOLO 检测 + 双目测距。
 
 用法:
     # ultralytics 模式
-    .venv/bin/python -m examples.yolo_stereo_distance
+    python -m examples.yolo_stereo_distance
 
     # ONNX 模式 (无 ultralytics 依赖)
-    .venv/bin/python -m examples.yolo_stereo_distance --mode onnx \\
+    python -m examples.yolo_stereo_distance --mode onnx \\
         --yolo models/yolov8n.onnx
 
 键位:
@@ -74,7 +74,7 @@ def load_coco_names(path: str = "models/coco.names") -> list[str]:
 # ============== 检测器 ==============
 def detect_ultralytics(model, img: np.ndarray, conf: float = 0.4) -> list[tuple]:
     """ultralytics YOLO 接口。返回 [(x1,y1,x2,y2,name,cnf), ...]"""
-    res = model(img, conf=conf, verbose=False)[0]
+    res = model(img, device="cpu", conf=conf, verbose=False)[0]
     boxes = []
     xyxy = res.boxes.xyxy.cpu().numpy()
     cls = res.boxes.cls.cpu().numpy().astype(int)

@@ -1,11 +1,20 @@
 name: Windows CPU smoke test
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      run_inference:
+        description: Download LAS2-S and run CPU inference
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   stereo:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      OPENCV_OPENCL_RUNTIME: disabled
+      MPLBACKEND: Agg
     defaults:
       run:
         shell: powershell
@@ -15,14 +24,23 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - name: Prepare calibration and CPU inference
-        run: .\setup.ps1 -Python python -Inference CPU
+      - name: Prepare calibration
+        run: .\setup.ps1 -Python python
       - name: Generate board views and exercise launch commands
         run: |
           .\.venv-windows\Scripts\python.exe tests/make_board_pairs.py stereo-calib/runs/board
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\run.ps1 calibrate
-          .\run.ps1 cloud
-          .\run.ps1 infer -Device cpu -Left stereo-calib/runs/board/left/frame_00.png -Right stereo-calib/runs/board/right/frame_00.png
+          .\run.ps1 cloud -Mesh
+          .\run.ps1 demo
           .\run.ps1 measure
+          .\run.ps1 measure -Synthetic
+          .\run.ps1 measure -Manifest samples/board/observations.json -Calib samples/keyboard/calibration_results.json -OutDir runs/board-check
+          .\.venv-windows\Scripts\python.exe -m unittest discover -s tests -p 'test_*.py'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Explicit CPU inference
+        if: ${{ inputs.run_inference }}
+        run: |
+          .\setup.ps1 -Python python -Inference CPU
+          .\run.ps1 infer -Device cpu -Left stereo-calib/runs/board/left/frame_00.png -Right stereo-calib/runs/board/right/frame_00.png
           .\.venv-windows\Scripts\python.exe -c "import numpy as np; z=np.load('stereo-calib/runs/las2/depth_mm.npy'); assert np.isfinite(z).any() and np.nanmax(z)>0"

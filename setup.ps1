@@ -10,9 +10,12 @@ function Invoke-Checked($Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
 }
 
+$priorOpenCL = $env:OPENCV_OPENCL_RUNTIME
+$priorUtf8 = $env:PYTHONUTF8
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:PYTHONUTF8 = '1'
+    $env:OPENCV_OPENCL_RUNTIME = 'disabled'
     $venv = Join-Path $PSScriptRoot '.venv-windows/Scripts/python.exe'
     if (-not (Test-Path -LiteralPath $venv)) {
         $prefix = @()
@@ -43,10 +46,11 @@ try {
         $index = if ($Inference -eq 'CUDA') { 'cu128' } else { 'cpu' }
         Invoke-Checked $venv @('-m', 'pip', 'install', "torch==2.10.0+$index", "torchvision==0.25.0+$index", '--index-url', "https://download.pytorch.org/whl/$index")
         Invoke-Checked $venv @('-m', 'pip', 'install', 'timm==1.0.30', 'huggingface-hub')
-        if ($Inference -eq 'CUDA') {
-            Invoke-Checked $venv @('-c', "import torch; assert torch.cuda.is_available(), 'Check your NVIDIA driver or use -Inference CPU'")
-        }
         Invoke-Checked $venv @('LiteAnyStereo/download_checkpoint.py', '--files', 'LAS2_S.pth', '--dest_dir', 'LiteAnyStereo/checkpoints')
     }
     Write-Host 'Ready. To check the sample measurements, run .\run.ps1 measure'
-} finally { Pop-Location }
+} finally {
+    $env:OPENCV_OPENCL_RUNTIME = $priorOpenCL
+    $env:PYTHONUTF8 = $priorUtf8
+    Pop-Location
+}

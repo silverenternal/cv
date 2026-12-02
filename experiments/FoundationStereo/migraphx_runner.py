@@ -1,233 +1,197 @@
-"""migraphx_runner.py — Thin Python wrapper around AMD MIGraphX C API.
+"""Execute ONNX with the ROCm MIGraphX C ABI v3 and host-backed NumPy tensors.
 
-Loads an ONNX model, compiles it for the discrete 7800 XT (gfx1101), and runs
-inference. Bypasses onnxruntime entirely — uses libmigraphx_c.so.3 directly via
-ctypes. This is the AMD-native path that doesn't suffer the onnxruntime-rocm EP
-registration bugs.
-
-Usage:
-    runner = MIGraphXRunner('model.onnx')
-    inputs = {'left': left_nchw_fp32, 'right': right_nchw_fp32}   # numpy
-    for name, arr in runner.run(inputs): print(name, arr.shape)
+The caller selects a target explicitly, e.g. MIGraphXRunner(path, target="gpu").
 """
-import ctypes, os
-from typing import Dict, List, Tuple
+import argparse
+import ctypes as ct
+import os
+from contextlib import ExitStack
 
 import numpy as np
 
 
-# -- ctypes helpers ----------------------------------------------------------
-_LIB = None
-def _lib():
-    global _LIB
-    if _LIB is not None:
-        return _LIB
-    # Trust the venv activate hook; LD_LIBRARY_PATH already includes /opt/rocm/lib
-    lib = ctypes.CDLL('libmigraphx_c.so.3', mode=ctypes.RTLD_GLOBAL)
-    # Declare common signatures (most APIs share same pointer+size+enum style)
-    int_p = ctypes.POINTER(ctypes.c_int)
-    size_p = ctypes.POINTER(ctypes.c_size_t)
-    void_pp = ctypes.POINTER(ctypes.c_void_p)
-    ccharp = ctypes.c_char_p
+Handle = ct.c_void_p
+Size = ct.c_size_t
+SizeArray = ct.POINTER(Size)
+# migraphx_shape_datatype_t from the ABI v3 header: tuple, fp4x2, bool, half, float.
+FLOAT_TYPES = {3: np.dtype("float16"), 4: np.dtype("float32")}
 
-    # status functions (return int)
-    for name in [
-        'migraphx_onnx_options_create', 'migraphx_onnx_options_destroy',
-        'migraphx_parse_onnx_buffer',
-        'migraphx_program_parameter_shapes_size', 'migraphx_program_parameter_shapes_names',
-        'migraphx_program_parameter_shapes_get',
-        'migraphx_program_parameter_shapes_destroy',
-        'migraphx_target_create', 'migraphx_target_destroy',
-        'migraphx_compile_options_create', 'migraphx_compile_options_destroy',
-        'migraphx_program_compile',
-        'migraphx_program_get_parameter_shapes',
-        'migraphx_shapes_size', 'migraphx_shapes_destroy',
-        'migraphx_program_parameters_create', 'migraphx_program_parameters_destroy',
-        'migraphx_program_parameters_add',
-        'migraphx_program_run', 'migraphx_arguments_size', 'migraphx_arguments_get',
-        'migraphx_argument_buffer', 'migraphx_arguments_destroy',
-        'migraphx_shape_create', 'migraphx_shape_destroy',
-        'migraphx_argument_create', 'migraphx_argument_destroy',
-        'migraphx_program_destroy', 'migraphx_program_get_output_shapes',
-    ]:
-        fn = getattr(lib, name)
-        fn.restype = ctypes.c_int
-        fn.argtypes = []
-    # Allocate functions
-    lib.migraphx_onnx_options_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-    lib.migraphx_onnx_options_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_parse_onnx_buffer.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p
-    ]
-    lib.migraphx_program_parameter_shapes_size.argtypes = [size_p, ctypes.c_void_p]
-    lib.migraphx_program_parameter_shapes_names.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-    lib.migraphx_program_parameter_shapes_get.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
-    lib.migraphx_program_parameter_shapes_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_target_create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
-    lib.migraphx_target_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_compile_options_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-    lib.migraphx_compile_options_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_program_compile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    lib.migraphx_program_get_parameter_shapes.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-    lib.migraphx_shapes_size.argtypes = [size_p, ctypes.c_void_p]
-    lib.migraphx_shapes_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_program_parameters_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-    lib.migraphx_program_parameters_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_program_parameters_add.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-    lib.migraphx_program_run.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p]
-    lib.migraphx_arguments_size.argtypes = [size_p, ctypes.c_void_p]
-    lib.migraphx_arguments_get.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_size_t]
-    lib.migraphx_argument_buffer.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.c_void_p]
-    lib.migraphx_arguments_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_shape_create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, size_p, ctypes.c_size_t]
-    lib.migraphx_shape_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_argument_create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p]
-    lib.migraphx_argument_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_program_destroy.argtypes = [ctypes.c_void_p]
-    lib.migraphx_program_get_output_shapes.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+
+def _library():
+    lib = ct.CDLL("libmigraphx_c.so.3")
+    out = ct.POINTER(Handle)
+    signatures = {
+        "onnx_options_create": [out],
+        "onnx_options_destroy": [Handle],
+        "parse_onnx": [out, ct.c_char_p, Handle],
+        "program_destroy": [Handle],
+        "program_get_parameter_shapes": [out, Handle],
+        "program_parameter_shapes_destroy": [Handle],
+        "program_parameter_shapes_size": [ct.POINTER(Size), Handle],
+        "program_parameter_shapes_names": [ct.POINTER(ct.c_char_p), Handle],
+        "program_parameter_shapes_get": [out, Handle, ct.c_char_p],
+        "target_create": [out, ct.c_char_p],
+        "target_destroy": [Handle],
+        "compile_options_create": [out],
+        "compile_options_destroy": [Handle],
+        "compile_options_set_offload_copy": [Handle, ct.c_bool],
+        "program_compile": [Handle, Handle, Handle],
+        "program_parameters_create": [out],
+        "program_parameters_destroy": [Handle],
+        "program_parameters_add": [Handle, ct.c_char_p, Handle],
+        "argument_create": [out, Handle, Handle],
+        "argument_destroy": [Handle],
+        "program_run": [out, Handle, Handle],
+        "arguments_destroy": [Handle],
+        "arguments_size": [ct.POINTER(Size), Handle],
+        "arguments_get": [out, Handle, Size],
+        "argument_shape": [out, Handle],
+        "argument_buffer": [out, Handle],
+        "shape_lengths": [ct.POINTER(SizeArray), ct.POINTER(Size), Handle],
+        "shape_strides": [ct.POINTER(SizeArray), ct.POINTER(Size), Handle],
+        "shape_dynamic": [ct.POINTER(ct.c_bool), Handle],
+        "shape_type": [ct.POINTER(ct.c_int), Handle],
+        "shape_bytes": [ct.POINTER(Size), Handle],
+    }
+    for name, args in signatures.items():
+        fn = getattr(lib, f"migraphx_{name}")
+        fn.argtypes = args
+        fn.restype = ct.c_int
     return lib
 
 
-_DTYPE_MAP = {
-    np.dtype('float32'): 1,    # migraphx_shape_float_type (post tuple/fp4x2)
-    np.dtype('float16'): 2,
-    # Add more if needed
-}
+def _call(fn, *args):
+    status = fn(*args)
+    if status != 0:
+        raise RuntimeError(f"{fn.__name__} failed with MIGraphX status {status}")
 
 
-def _check(s, op):
-    if s != 0:
-        raise RuntimeError(f'{op} failed with status={s}')
+def _result(fn, result_type, *args):
+    result = result_type()
+    _call(fn, ct.byref(result), *args)
+    return result.value
+
+
+def _owned(stack, lib, create, destroy, *args):
+    handle = _result(getattr(lib, f"migraphx_{create}"), Handle, *args)
+    stack.callback(getattr(lib, f"migraphx_{destroy}"), handle)
+    return handle
+
+
+def _extent(fn, shape):
+    data, count = SizeArray(), Size()
+    _call(fn, ct.byref(data), ct.byref(count), shape)
+    return tuple(data[:count.value]) if count.value else ()
+
+
+def _tensor_layout(lib, shape):
+    if _result(lib.migraphx_shape_dynamic, ct.c_bool, shape):
+        raise ValueError("This runner requires concrete input/output shapes.")
+    type_id = _result(lib.migraphx_shape_type, ct.c_int, shape)
+    if type_id not in FLOAT_TYPES:
+        raise TypeError(f"Unsupported tensor type {type_id}; expected FP16 or FP32.")
+    dtype = FLOAT_TYPES[type_id]
+    dims = _extent(lib.migraphx_shape_lengths, shape)
+    strides = tuple(n * dtype.itemsize for n in _extent(lib.migraphx_shape_strides, shape))
+    size = _result(lib.migraphx_shape_bytes, Size, shape)
+    return dtype, dims, strides, size
+
+
+def _copy_host_output(address, size, dtype, dims, strides):
+    if 0 in dims:
+        return np.empty(0, dtype=dtype)
+    if not address or not size:
+        raise ValueError("MIGraphX returned an empty buffer for a nonempty tensor")
+    buffer = (ct.c_ubyte * size).from_address(address)
+    # NumPy validates the requested shape and strides against the buffer size.
+    return np.ndarray(dims, dtype=dtype, buffer=buffer, strides=strides).flatten()
 
 
 class MIGraphXRunner:
-    def __init__(self, onnx_path: str, target: str = 'gpu'):
-        self.lib = _lib()
-        with open(onnx_path, 'rb') as f:
-            data = f.read()
-        buf = ctypes.create_string_buffer(data)
-        data_ptr = ctypes.cast(buf, ctypes.c_void_p).value
+    def __init__(self, onnx_path: str, target: str):
+        self.lib = lib = _library()
+        with ExitStack() as owned, ExitStack() as temporary:
+            options = _owned(temporary, lib, "onnx_options_create", "onnx_options_destroy")
+            self._prog = _owned(owned, lib, "parse_onnx", "program_destroy", os.fsencode(onnx_path), options)
+            tgt = _owned(temporary, lib, "target_create", "target_destroy", target.encode())
+            opts = _owned(temporary, lib, "compile_options_create", "compile_options_destroy")
+            # The C API receives host input pointers and must return host output pointers.
+            _call(lib.migraphx_compile_options_set_offload_copy, opts, True)
+            _call(lib.migraphx_program_compile, self._prog, tgt, opts)
+            self._inputs = _owned(owned, lib, "program_get_parameter_shapes",
+                                  "program_parameter_shapes_destroy", self._prog)
+            count = _result(lib.migraphx_program_parameter_shapes_size, Size, self._inputs)
+            names = (ct.c_char_p * count)()
+            if count:
+                _call(lib.migraphx_program_parameter_shapes_names, names, self._inputs)
+            self.input_names = {name.decode() for name in names}
+            self._resources = owned.pop_all()
 
-        # Parse
-        opts = ctypes.c_void_p()
-        _check(self.lib.migraphx_onnx_options_create(ctypes.byref(opts)), 'onnx_options_create')
-        prog = ctypes.c_void_p()
-        _check(self.lib.migraphx_parse_onnx_buffer(
-            ctypes.byref(prog), data_ptr, len(data), opts.value
-        ), 'parse_onnx_buffer')
-        self.lib.migraphx_onnx_options_destroy(opts)
-        self._prog = prog
+    def close(self):
+        self._resources.close()
+        self._prog = None
+        self._inputs = None
 
-        # Get input parameter count
-        inputs = ctypes.c_void_p()
-        _check(self.lib.migraphx_program_get_parameter_shapes(
-            ctypes.byref(inputs), self._prog
-        ), 'get_parameter_shapes')
-        _check(self.lib.migraphx_program_get_parameter_shapes(
-            ctypes.byref(inputs), self._prog
-        ), 'get_parameter_shapes')
-        self._inputs = inputs
-        n_in = ctypes.c_size_t()
-        _check(self.lib.migraphx_program_parameter_shapes_size(
-            ctypes.byref(n_in), self._inputs
-        ), 'parameter_shapes_size')
-        # NOTE: `migraphx_program_parameter_shapes_names` writes its result in a way
-        # that doesn't match its `const char**` declaration (the first name string is
-        # stored inline rather than as a pointer), so dereferencing the returned pointer
-        # segfaults. We work around by hardcoding input names for known models
-        # (e.g. FoundationStereo uses 'left'/'right'). `_input_shape(name)` validates.
-        self._input_names = []
-        print(f'[migra-runner] n_inputs={n_in.value} (names not extracted; supply your own)')
+    def __enter__(self):
+        return self
 
-        # Compile
-        tgt = ctypes.c_void_p()
-        _check(self.lib.migraphx_target_create(ctypes.byref(tgt), target.encode()), 'target_create')
-        copts = ctypes.c_void_p()
-        _check(self.lib.migraphx_compile_options_create(ctypes.byref(copts)), 'compile_options_create')
-        _check(self.lib.migraphx_program_compile(self._prog, tgt, copts), 'program_compile')
-        self.lib.migraphx_compile_options_destroy(copts)
-        self.lib.migraphx_target_destroy(tgt)
-        print(f'[migra-runner] compiled OK for target={target}')
-
-    def _input_shape(self, name: str):
-        # Get shape for input — returns a `const_migraphx_shape_t*` (opaque pointer).
-        # We don't inspect the shape layout; just pass it to argument_create.
-        shape = ctypes.c_void_p()
-        s = self.lib.migraphx_program_parameter_shapes_get(
-            ctypes.byref(shape), self._inputs, name.encode()
-        )
-        if s != 0:
-            raise KeyError(f'no input named {name!r}')
-        return shape
-
-    def input_shape(self, name: str):
-        """Public: probe whether `name` is a valid input. Returns the shape handle or raises."""
-        return self._input_shape(name)
-
-    def run(self, inputs: Dict[str, np.ndarray]) -> List[Tuple[str, np.ndarray]]:
-        # Build parameters
-        params = ctypes.c_void_p()
-        _check(self.lib.migraphx_program_parameters_create(ctypes.byref(params)), 'parameters_create')
-
-        bufs = []
-        for name in inputs:  # iterate user-supplied names; validate via _input_shape
-            arr = np.ascontiguousarray(inputs[name], dtype=np.float32)
-            shape = self._input_shape(name)
-            arg = ctypes.c_void_p()
-            _check(self.lib.migraphx_argument_create(
-                ctypes.byref(arg), shape, arr.ctypes.data
-            ), f'argument_create({name})')
-            bufs.append(arg)
-            _check(self.lib.migraphx_program_parameters_add(params, name.encode(), arg), f'parameters_add({name})')
-
-        outs = ctypes.c_void_p()
-        _check(self.lib.migraphx_program_run(ctypes.byref(outs), self._prog, params), 'program_run')
-
-        for arg in bufs:
-            self.lib.migraphx_argument_destroy(arg)
-
-        n = ctypes.c_size_t()
-        _check(self.lib.migraphx_arguments_size(ctypes.byref(n), outs), 'arguments_size')
-        results = []
-        for i in range(n.value):
-            out_arg = ctypes.c_void_p()
-            _check(self.lib.migraphx_arguments_get(ctypes.byref(out_arg), outs, i), f'arguments_get({i})')
-            buf_ptr = ctypes.c_char_p()
-            _check(self.lib.migraphx_argument_buffer(ctypes.byref(buf_ptr), out_arg), f'argument_buffer({i})')
-            # The buffer is a void* cast to char_p; reinterpret as float32 array
-            addr = ctypes.cast(buf_ptr, ctypes.POINTER(ctypes.c_float))
-            # Length unknown from this side; caller knows from model
-            # For now: take a reasonable estimate (full buffer)
-            # The MIGraphX C API doesn't expose buffer size; rely on caller to reshape via output meta.
-            data = np.frombuffer(
-                (ctypes.c_float * (1 << 24)).from_address(ctypes.cast(addr, ctypes.c_void_p).value),
-                dtype=np.float32
-            ).copy()  # copy since the underlying buffer lifetime is tied to outs
-            results.append((f'output_{i}', data))
-            self.lib.migraphx_argument_destroy(out_arg)
-
-        self.lib.migraphx_arguments_destroy(outs)
-        self.lib.migraphx_program_parameters_destroy(params)
-        return results
+    def __exit__(self, *_):
+        self.close()
 
     def __del__(self):
-        try:
-            if hasattr(self, '_inputs') and self._inputs:
-                self.lib.migraphx_program_parameter_shapes_destroy(self._inputs)
-            if hasattr(self, '_prog') and self._prog:
-                self.lib.migraphx_program_destroy(self._prog)
-        except Exception:
-            pass
+        if hasattr(self, "_resources"):
+            self.close()
+
+    def input_shape(self, name: str):
+        if self._prog is None:
+            raise RuntimeError("Runner is closed")
+        if name not in self.input_names:
+            raise KeyError(f"Unknown input {name!r}")
+        return ct.c_void_p(_result(self.lib.migraphx_program_parameter_shapes_get, Handle,
+                                   self._inputs, name.encode()))
+
+    def run(self, inputs: dict[str, np.ndarray]):
+        if self._prog is None:
+            raise RuntimeError("Runner is closed")
+        if inputs.keys() != self.input_names:
+            raise ValueError(f"Expected model inputs {sorted(self.input_names)}.")
+        lib = self.lib
+        # MIGraphX borrows the input buffers until the synchronous run completes.
+        host_inputs = []
+        with ExitStack() as stack:
+            params = _owned(stack, lib, "program_parameters_create", "program_parameters_destroy")
+            for name, value in inputs.items():
+                shape = self.input_shape(name)
+                dtype, dims, strides, size = _tensor_layout(lib, shape)
+                arr = np.ascontiguousarray(value, dtype=dtype)
+                if arr.shape != dims or arr.nbytes != size or any(
+                    d > 1 and a != b for d, a, b in zip(dims, arr.strides, strides, strict=True)
+                ):
+                    raise ValueError(f"Input {name!r} needs a packed {dtype} array of shape {dims}")
+                host_inputs.append(arr)
+                arg = _owned(stack, lib, "argument_create", "argument_destroy", shape, arr.ctypes.data)
+                _call(lib.migraphx_program_parameters_add, params, name.encode(), arg)
+            outputs = _owned(stack, lib, "program_run", "arguments_destroy", self._prog, params)
+            count = _result(lib.migraphx_arguments_size, Size, outputs)
+            results = []
+            for i in range(count):
+                # argument and shape are borrowed from the outputs collection.
+                arg = _result(lib.migraphx_arguments_get, Handle, outputs, i)
+                shape = _result(lib.migraphx_argument_shape, Handle, arg)
+                dtype, dims, strides, size = _tensor_layout(lib, shape)
+                address = _result(lib.migraphx_argument_buffer, Handle, arg) if size else None
+                array = _copy_host_output(address, size, dtype, dims, strides)
+                results.append((f"output_{i}", array))
+            return results
 
 
-if __name__ == '__main__':
-    import sys
-    if len(sys.argv) < 4:
-        print('usage: python migraphx_runner.py model.onnx left.npy right.npy')
-        sys.exit(1)
-    onnx_path, l_npy, r_npy = sys.argv[1], sys.argv[2], sys.argv[3]
-    runner = MIGraphXRunner(onnx_path)
-    left = np.load(l_npy)
-    right = np.load(r_npy)
-    for name, out in runner.run({'left': left, 'right': right}):
-        print(f'  {name}: shape={out.shape} dtype={out.dtype} min={out.min():.2f} max={out.max():.2f}')
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    parser.add_argument("left")
+    parser.add_argument("right")
+    parser.add_argument("--target", choices=("gpu", "ref"), required=True)
+    args = parser.parse_args()
+    with MIGraphXRunner(args.model, target=args.target) as runner:
+        for name, tensor in runner.run({"left": np.load(args.left), "right": np.load(args.right)}):
+            print(f"{name}: {tensor.size} values, dtype={tensor.dtype}")

@@ -19,3 +19,8 @@ __pycache__/
 .workbuddy-ai/
 .env
 .env.*
+
+# Local geometry runs and Python tool caches
+/runs/
+.pytest_cache/
+.ruff_cache/

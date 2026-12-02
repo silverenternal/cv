@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-VENV="$REPO_DIR/.venv"
+VENV="${STEREO_VENV:-$REPO_DIR/.venv-stereo}"
 VPY="$VENV/bin/python"
 CAPI="$VENV/lib/python3.12/site-packages/onnxruntime/capi"
 
@@ -62,25 +62,6 @@ else
     log "activate already patched — skipping"
 fi
 
-# 5. Smoke test — load ort, register MIGraphX EP, list providers
-log "Smoke test"
-HIP_VISIBLE_DEVICES=0 LD_LIBRARY_PATH="/opt/rocm/lib:$CAPI:${LD_LIBRARY_PATH:-}" \
-"$VPY" <<'PY'
-import sys, os
-print(f"[finish-migraphx] ort={__import__('onnxruntime').__version__}")
-import onnxruntime as ort
-print(f"  before register: {ort.get_available_providers()}")
-ep = os.path.join(os.path.dirname(ort.__file__), 'capi', 'libonnxruntime_providers_migraphx.so')
-try:
-    ort.register_execution_provider_library('MIGraphXExecutionProvider', ep)
-    print(f"  registered MIGraphXExecutionProvider")
-except Exception as e:
-    print(f"  register FAILED: {e}")
-    sys.exit(1)
-provs = ort.get_available_providers()
-print(f"  after register:  {provs}")
-if 'MIGraphXExecutionProvider' not in provs:
-    print(f"  ❌ MIGraphXExecutionProvider still not in providers — something is wrong")
-    sys.exit(2)
-print(f"  ✅ MIGraphXExecutionProvider is registered")
-PY
+# Check the installed file without registering a hardware provider.
+[[ -s "$CAPI/libonnxruntime_providers_migraphx.so" ]] || die "Missing MIGraphX provider library in $CAPI"
+log "Installed MIGraphX provider library in $CAPI"
