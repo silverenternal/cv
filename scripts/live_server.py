@@ -507,6 +507,8 @@ def main():
                         help="maximum LAS2-S input width, preserving aspect ratio (default: 480)")
     parser.add_argument("--cpu-threads", type=int, default=2, help="PyTorch intra-op threads for LAS2-S (default: 2)")
     parser.add_argument("--yolo", type=Path, help="replace the default stereo-calib/models/yolov8n.onnx weights")
+    parser.add_argument("--detect-every", type=int, choices=range(1, 7), default=3, metavar="1–6",
+                        help="maximum pairs between YOLO detections during stable tracking (default: 3)")
     parser.add_argument("--measurement", choices=("yolo", "board", "manifest"), default="yolo",
                         help="measurement source (default: YOLOv8n detection and tracking)")
     parser.add_argument("--target", help="YOLO object class (default: keyboard)")
@@ -545,7 +547,7 @@ def main():
             target = args.target or getattr(source, "target", "keyboard")
             pipeline = StereoPipeline(Path(temp), data, args.las2, target, las2_width=args.las2_width,
                                       cpu_threads=args.cpu_threads, measurement_mode=measurement)
-            tracking = TrackedMeasurement(weights, target) if measurement == "yolo" else None
+            tracking = TrackedMeasurement(weights, target, args.detect_every) if measurement == "yolo" else None
             worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz, tracking)
             worker.start()
             print(f"Stereo workbench: http://127.0.0.1:{server.server_port}/", flush=True)

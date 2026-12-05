@@ -15,7 +15,7 @@ import numpy as np
 from auto_calibration import make_board, solve_board
 from measurement import RejectedFit, choose_fit, load_view, measurement_overlay, read_json
 from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
-from stereo_tracking import StereoTrack, YoloDetector
+from stereo_tracking import StereoFlow, StereoTrack, YoloDetector
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "stereo-calib"))
@@ -32,7 +32,11 @@ def load_image(path):
     return image
 
 
-def jpeg(image):
+def jpeg(image, max_width=None):
+    height, width = image.shape[:2]
+    if max_width is not None and width > max_width:
+        image = cv2.resize(image, (max_width, max(1, round(max_width * height / width))),
+                           interpolation=cv2.INTER_AREA)
     ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 77])
     if not ok:
         raise ValueError("JPEG encoding failed")
@@ -185,10 +189,11 @@ class TrackedMeasurement:
         "lost": "当前目标暂时丢失，等待重新匹配。",
     }
 
-    def __init__(self, weights, target):
+    def __init__(self, weights, target, detect_every=3):
         self.weights, self.target = weights, target
         self.detector = self.scope = None
         self.track = StereoTrack()
+        self.flow = StereoFlow(detect_every)
         self.session = MeasurementSession()
 
     def target_roi(self, detection, image):
@@ -204,13 +209,23 @@ class TrackedMeasurement:
         scope = (revision, epoch)
         if scope != self.scope:
             self.track.reset()
+            self.flow.clear()
             self.session.clear()
             self.scope = scope
         if self.detector is None:
             self.detector = YoloDetector(self.weights, ROOT / "stereo-calib/models/coco.names", self.target)
-        observations = [self.detector.detect(eye) for eye in eyes]
         previous_id = self.track.id
-        pair, state = self.track.update(observations, rig, rectification, timestamp)
+        proposal = self.flow.predict(eyes, timestamp) if rig else None
+        gray, pair, detection_source = None, None, "yolo"
+        if proposal:
+            observations, gray = proposal
+            pair, state = self.track.update(observations, rig, rectification, timestamp)
+            if pair is not None:
+                detection_source = "flow"
+        if pair is None:
+            gray = None
+            observations = [self.detector.detect(eye) for eye in eyes]
+            pair, state = self.track.update(observations, rig, rectification, timestamp)
         if previous_id != self.track.id:
             self.session.clear()
         specs = None
@@ -219,14 +234,18 @@ class TrackedMeasurement:
             specs = [self.target_roi(d, eye) for d, eye in zip(chosen, eyes)]
         readout, overlay = self.session.measure(
             sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state), draw_roi=False)
+        if readout["accepted"] and self.flow.detect_every > 1 and all(len(eye) == 1 for eye in observations):
+            self.flow.remember(eyes, chosen, timestamp, gray=gray)
+        else:
+            self.flow.clear()
         if pair is None:
             # Previous dimensions remain in the chart while the live result goes blank.
             readout["precise"] = None
         boxes = [[dict(xyxy=d.box, confidence=d.confidence, tracked=pair is not None and pair[side] == index)
                   for index, d in enumerate(eye)] for side, eye in enumerate(observations)]
         height, width = eyes[0].shape[:2]
-        tracking = dict(size=[width, height], images=[jpeg(eye) for eye in np.hsplit(overlay, 2)],
-                        boxes=boxes, id=self.track.id, label=self.target, state=state)
+        tracking = dict(size=[width, height], images=[jpeg(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
+                        boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source)
         result = dict(sequence=sequence, id=frame_id, revision=revision,
                       measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
                                        timeMs=round((perf_counter() - start) * 1000)))
@@ -357,7 +376,7 @@ class StereoPipeline:
             reason = "两目均需看见板面角点 11、18、58、51。"
         readout, overlay = self.measurements.measure(
             seq, frame_id, eyes, self.rig, specs, self.target, base, reason)
-        return dict(**readout, overlay=jpeg(overlay), reference=reference, method=method)
+        return dict(**readout, overlay=jpeg(overlay, max_width=1920), reference=reference, method=method)
 
     def calibration_view(self, eyes, detected):
         height, width = eyes[0].shape[:2]
@@ -380,8 +399,8 @@ class StereoPipeline:
                                            R=np.asarray(self.data[key]), P=proj).reshape(-1, 2)
                        for points, cam, key, proj in zip(detected, cameras, keys, (self.p1, self.p2))]
                 after = np.hstack(res).astype(float).round(2).tolist()
-        return dict(size=[width, height], ids=ids, raw=[jpeg(im) for im in eyes], before=pairs(detected),
-                    rectified=[jpeg(im) for im in rectified] if calibrated else None, after=after,
+        return dict(size=[width, height], ids=ids, raw=[jpeg(im, max_width=960) for im in eyes], before=pairs(detected),
+                    rectified=[jpeg(im, max_width=960) for im in rectified] if calibrated else None, after=after,
                     baselineMm=float(np.linalg.norm(self.rig.T) * 1000) if calibrated else None,
                     rms=self.data.get("rms_stereo_reprojection_error") if calibrated else None,
                     source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified

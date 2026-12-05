@@ -329,7 +329,8 @@
       const track = d.tracking;
       const [width, height] = track.size;
       setText('track-id', track.id ? `${track.label} · #${track.id}` : track.label);
-      setText('track-frame', `测量帧 #${d.seq} · ${d.timeMs} ms`);
+      const sourceName = track.source === 'flow' ? '光流跟踪' : 'YOLO 检测';
+      setText('track-frame', `#${d.seq} · ${sourceName} · ${d.timeMs} ms`);
       const states = {tracking: d.accepted ? '测量通过' : '已追踪 · 尺寸未通过',
         waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',
         ambiguous: '候选有歧义', lost: '目标暂时丢失'};
@@ -340,7 +341,8 @@
         const svg = get(`track-${side}-boxes`);
         svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
         const selectedBox = track.boxes[index].find(box => box.tracked);
-        setText(`track-${side}-conf`, selectedBox ? `#${track.id} · ${Math.round(100 * selectedBox.confidence)}%` :
+        const previous = track.source === 'flow' ? ' · 上次检测' : '';
+        setText(`track-${side}-conf`, selectedBox ? `#${track.id} · ${Math.round(100 * selectedBox.confidence)}%${previous}` :
           `${track.boxes[index].length} 个候选`);
         svg.replaceChildren(...track.boxes[index].map(box => {
           const [x1, y1, x2, y2] = box.xyxy;

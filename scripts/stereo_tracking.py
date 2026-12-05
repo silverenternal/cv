@@ -40,6 +40,109 @@ def box_iou(a, b):
     return intersection / area if area > 0 else 0.
 
 
+class StereoFlow:
+    """Refresh stereo ROIs between YOLO frames with checked sparse optical flow."""
+
+    def __init__(self, detect_every):
+        self.detect_every = detect_every
+        self.clear()
+
+    def clear(self):
+        self.previous = None
+        self.boxes = None
+        self.width = self.height = 0
+        self.since_detection = 0
+        self.detected_at = self.updated_at = None
+
+    @staticmethod
+    def gray(eye):
+        h, w = eye.shape[:2]
+        if w > 640:
+            eye = cv2.resize(eye, (640, round(640 * h / w)), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(eye, cv2.COLOR_BGR2GRAY)
+
+    @staticmethod
+    def move_box(previous, current, box):
+        x1, y1, x2, y2 = np.rint(box).astype(int)
+        width, height = x2 - x1, y2 - y1
+        if min(width, height) < 18:
+            return None
+        inset = max(2, round(.04 * min(width, height)))
+        roi = previous[y1+inset:y2-inset, x1+inset:x2-inset]
+        points = cv2.goodFeaturesToTrack(roi, maxCorners=36, qualityLevel=.015, minDistance=5)
+        if points is None or len(points) < 10:
+            return None
+        points += (x1 + inset, y1 + inset)
+        params = dict(winSize=(21, 21), maxLevel=2)
+        moved, forward, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None, **params)
+        if moved is None:
+            return None
+        forward_ok = (forward.ravel() == 1) & np.isfinite(moved.reshape(-1, 2)).all(axis=1)
+        required = max(10, .55 * len(points))
+        if forward_ok.sum() < required:
+            return None
+        origins, targets = points[forward_ok], moved[forward_ok]
+        restored, backward, _ = cv2.calcOpticalFlowPyrLK(current, previous, targets, None, **params)
+        if restored is None:
+            return None
+        good = (backward.ravel() == 1) & (np.linalg.norm((restored - origins).reshape(-1, 2), axis=1) < 1.)
+        if good.sum() < required:
+            return None
+        origins, targets = origins[good].reshape(-1, 2), targets[good].reshape(-1, 2)
+        transform, inliers = cv2.estimateAffinePartial2D(origins, targets, method=cv2.RANSAC,
+                                                       ransacReprojThreshold=1.5, maxIters=100)
+        if transform is None:
+            return None
+        support = inliers.ravel().astype(bool)
+        if support.sum() < max(8, .7 * len(origins)):
+            return None
+        spread = np.ptp(origins[support], axis=0)
+        if np.any(spread < [.18 * width, .18 * height]):
+            return None
+        scale = np.linalg.norm(transform[:, 0])
+        if not .82 <= scale <= 1.22:
+            return None
+        vertices = np.array([[x1, y1], [x1, y2], [x2, y1], [x2, y2]])
+        updated = vertices @ transform[:, :2].T + transform[:, 2]
+        # An axis-aligned envelope is constrained by the last observed box to
+        # avoid repeatedly enlarging it when a rectangular target rotates.
+        centre = updated.mean(axis=0)
+        if np.linalg.norm(centre - vertices.mean(axis=0)) > .38 * np.hypot(width, height):
+            return None
+        lo = centre - scale * np.array([width, height]) / 2
+        hi = centre + scale * np.array([width, height]) / 2
+        if (lo < 1).any() or (hi > np.array(current.shape[::-1]) - 1).any():
+            return None
+        return np.r_[lo, hi]
+
+    def predict(self, eyes, now):
+        if (self.previous is None or self.since_detection >= self.detect_every - 1
+                or now - self.detected_at > .85 or now - self.updated_at > .55):
+            return None
+        if any(image.shape[:2] != (self.height, self.width) for image in eyes):
+            return None
+        gray = [self.gray(eye) for eye in eyes]
+        observations = []
+        for previous, current, detection in zip(self.previous, gray, self.boxes):
+            scale = np.tile(np.array(previous.shape[::-1]) / [self.width, self.height], 2)
+            moved = self.move_box(previous, current, detection.box * scale)
+            if moved is None:
+                return None
+            box = tuple(np.rint(moved / scale).astype(int).tolist())
+            observations.append([Detection(box, detection.confidence)])
+        return observations, gray
+
+    def remember(self, eyes, boxes, now, gray=None):
+        self.height, self.width = eyes[0].shape[:2]
+        self.boxes, self.updated_at = boxes, now
+        self.previous = gray if gray is not None else [self.gray(eye) for eye in eyes]
+        if gray is None:
+            self.detected_at = now
+            self.since_detection = 0
+        else:
+            self.since_detection += 1
+
+
 class StereoTrack:
     """Maintain one unambiguous measurement target with a shared ID for both eyes."""
 

@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import numpy as np
 
-from live_pipeline import StereoPipeline, TrackedMeasurement, load_image
+from live_pipeline import StereoPipeline, TrackedMeasurement, cv2, load_image
 from measurement import read_json
 from measurement_demo import create_demo
 from stereo_tracking import Detection, StereoTrack
@@ -19,6 +19,7 @@ from stereo_tracking import Detection, StereoTrack
 class StereoTrackingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cv2.setNumThreads(1)
         cls.temp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.temp.name)
         calibration, manifest = create_demo(cls.root / "synthetic")
@@ -74,7 +75,7 @@ class StereoTrackingTests(unittest.TestCase):
             def detect(self, _image):
                 return self.outputs.popleft()
 
-        measure = TrackedMeasurement(self.root / "never-opened.onnx", "keyboard")
+        measure = TrackedMeasurement(self.root / "never-opened.onnx", "keyboard", detect_every=1)
         measure.detector = SavedDetector()
         rig = self.pipeline.rig
 
@@ -120,6 +121,51 @@ class StereoTrackingTests(unittest.TestCase):
         self.assertEqual(result["tracking"]["state"], "waiting_calibration")
         self.assertTrue(result["tracking"]["boxes"][0])
         self.assertIsNone(result["length"])
+
+    def test_keyframes_reduce_detector_calls_and_keep_full_resolution_fit(self):
+        frame = self.specs[0]
+        originals, boxes = [], []
+        for side in ("left", "right"):
+            image = load_image(self.fixture / frame[side]["image"])
+            box = self.prediction(frame, side).box
+            x1, y1, x2, y2 = box
+            for y in np.linspace(y1 + .25 * (y2 - y1), y2 - .25 * (y2 - y1), 5):
+                for x in np.linspace(x1 + .20 * (x2 - x1), x2 - .20 * (x2 - x1), 9):
+                    cv2.circle(image, (round(x), round(y)), 3, (90, 90, 90), -1)
+            originals.append(image)
+            boxes.append(box)
+
+        class CountedDetector:
+            def __init__(self):
+                self.calls, self.shift = 0, 0
+
+            def detect(self, _image):
+                box = boxes[self.calls % 2]
+                self.calls += 1
+                return [Detection(tuple(n + self.shift if i % 2 == 0 else n for i, n in enumerate(box)), .91)]
+
+        measure = TrackedMeasurement(self.root / "never-opened.onnx", "keyboard", detect_every=3)
+        measure.detector = CountedDetector()
+        reports = []
+        for i in range(10):
+            measure.detector.shift = i * 2
+            images = [cv2.warpAffine(eye, np.float32([[1, 0, i*2], [0, 1, 0]]),
+                                     eye.shape[1::-1], borderValue=(39, 39, 39)) for eye in originals]
+            packet, _ = measure(i, str(i), 1, 0, i*.16, images, self.pipeline.rig, self.transforms)
+            reports.append(packet["measurement"])
+        self.assertEqual(measure.detector.calls, 8)
+        self.assertEqual([r["tracking"]["source"] for r in reports], ["yolo", "flow", "flow"] * 3 + ["yolo"])
+        self.assertEqual({r["tracking"]["id"] for r in reports}, {1})
+        self.assertTrue(all(r["accepted"] for r in reports), [r["reason"] for r in reports])
+        np.testing.assert_allclose([r["length"] for r in reports], 280, atol=1)
+        np.testing.assert_allclose([r["width"] for r in reports], 115, atol=.75)
+        # A blank second view destroys flow support and triggers detection again.
+        measure.detector = CountedDetector()
+        images[1] = np.full_like(images[1], 39)
+        packet, _ = measure(10, "lost", 1, 0, 1.6, images, self.pipeline.rig, self.transforms)
+        self.assertEqual(measure.detector.calls, 2)
+        self.assertFalse(packet["measurement"]["accepted"])
+        self.assertIsNone(packet["measurement"]["width"])
 
 
 if __name__ == "__main__":

@@ -76,7 +76,7 @@ bash setup.sh --calib
 .venv-stereo/bin/python scripts/live_server.py --las2 LiteAnyStereo/checkpoints/LAS2_S.pth --las2-width 320 --cpu-threads 4
 ```
 
-**YOLO 追踪和测量。** 默认从 `stereo-calib/models/yolov8n.onnx` 加载 COCO 检测权重，可用 `-Yolo` 或 `--yolo` 指定其他路径。缺少权重时，测量面板会显示文件位置。运行时用基础环境的 OpenCV DNN CPU，两眼各运行一次检测。默认类别是 `keyboard`，可用 Windows 的 `-Target` 或 Linux 的 `--target` 选择其他 COCO 类别。测量的物理模型适用于平面刚性矩形边界。从 PT 权重导出时，在单独的 Ultralytics 环境运行下面的命令，再把生成的 ONNX 放到上述位置。采用静态 640 × 640 输入和原始检测头，由应用做 NMS。[YOLOv8n PT 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) · [Ultralytics 导出文档](https://docs.ultralytics.com/modes/export/)
+**YOLO 追踪和测量。** 默认从 `stereo-calib/models/yolov8n.onnx` 加载 COCO 检测权重，可用 `-Yolo` 或 `--yolo` 指定其他路径。缺少权重时，测量面板会显示文件位置。YOLO 检测帧使用 OpenCV DNN CPU 分别检测两眼。默认类别是 `keyboard`，可用 Windows 的 `-Target` 或 Linux 的 `--target` 选择其他 COCO 类别。测量的物理模型适用于平面刚性矩形边界。从 PT 权重导出时，在单独的 Ultralytics 环境运行下面的命令，再把生成的 ONNX 放到上述位置。采用静态 640 × 640 输入和原始检测头，由应用做 NMS。[YOLOv8n PT 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) · [Ultralytics 导出文档](https://docs.ultralytics.com/modes/export/)
 
 ```text
 yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=False opset=12 device=cpu
@@ -85,3 +85,15 @@ yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=Fal
 后端默认最多处理每秒三对几何帧。Windows 的 `-Hz` 和 Linux 的 `--hz` 可以提高到 10。YOLO 测量和 LAS2-S 各自更新，各保留一对待处理图像。实际帧率取决于 CPU 和模型分辨率。终端运行期间可用页面中的「暂停」冻结当前读数。更换标定时会清除旧参数生成的模型结果。
 
 这次联调使用模拟检测输出验证追踪 ID、双目配对、遮挡处理、前端框与毫米读数。真实模型帧率和实物绝对精度需要用对应双目相机和量具实测。
+
+## 纯 CPU 演示
+
+启动时只接双目相机和标定文件，SGBM 提供点云，YOLO 负责测量目标。前端预览图最多 960 px 宽，标定、亚像素边缘和毫米拟合仍使用原分辨率。
+
+```powershell
+.\run.ps1 live -UseCamera -Camera 0 -Calib runs/calib/calibration_results.json -Hz 6 -DetectEvery 3
+```
+
+追踪稳定时，每三对处理图像运行一次 YOLO，其余帧用稀疏光流更新两目目标框。光流做前后向一致性检查，两目仍要通过配对质量检查。框内仍从每对原图重新计算尺寸。多个候选、跟踪失稳或长时间未检测时会提前运行 YOLO，光流帧在界面注明使用上一次检测的置信度。快速移动或遮挡频繁时可试 `-DetectEvery 2`，设成 `1` 则逐对运行 YOLO。Linux 对应参数为 `--detect-every`。[OpenCV 稀疏光流](https://docs.opencv.org/4.10.0/dc/d6b/group__video__track.html)
+
+在 10 对带纹理的合成图上，用模拟 YOLO 框测试。关键帧模式调用检测器 8 次，逐对模式需要 20 次。10 对图均通过尺寸检查。现场可用面板的帧类型和耗时区分模型开销与光流帧开销。
