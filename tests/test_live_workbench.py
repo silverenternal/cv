@@ -25,11 +25,11 @@ from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 class LiveWorkbenchTests(unittest.TestCase):
     @contextmanager
-    def launch(self):
+    def launch(self, *options):
         env = dict(os.environ, OPENCV_OPENCL_RUNTIME="disabled", PYTHONUTF8="1")
         child = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts/live_server.py"), "--port", "0", "--hz", "4",
-             "--measurement", "board"],
+             "--measurement", "board", *options],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         try:
@@ -185,6 +185,30 @@ class LiveWorkbenchTests(unittest.TestCase):
                 finally:
                     release.set()
                     worker.close()
+
+    def test_api_auto_calibrates_and_exports_the_measured_board_scale(self):
+        with self.launch("--hz", "10") as url:
+            content = json.dumps({"action": "auto_start", "squareMm": 24.3}).encode()
+            with urlopen(Request(url + "/api/control", content, {"Content-Type": "application/json"}),
+                         timeout=4) as response:
+                self.assertEqual(response.status, 202)
+            deadline = time.monotonic() + 22
+            while time.monotonic() < deadline:
+                with urlopen(url + "/api/frame", timeout=4) as response:
+                    packet = json.load(response)
+                auto = packet["autoCalibration"]
+                if auto["phase"] == "applied" and packet["frame"] is not None:
+                    break
+                self.assertNotEqual(auto["phase"], "failed", auto)
+                time.sleep(.12)
+            else:
+                self.fail(auto)
+            self.assertEqual(packet["frame"]["revision"], 2)
+            self.assertGreaterEqual(auto["collected"], 16)
+            self.assertEqual(auto["quality"]["validation_pairs"], 3)
+            with urlopen(url + "/api/calibration", timeout=4) as response:
+                calibration = json.load(response)
+            self.assertEqual(calibration["live_quality"]["square_length_mm"], 24.3)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
 import cv2
 import numpy as np
 
+from auto_calibration import make_board, solve_board
 from measurement import RejectedFit, choose_fit, load_view, measurement_overlay, read_json
 from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
 from stereo_tracking import StereoTrack, YoloDetector
@@ -22,13 +23,6 @@ from stereo_calib.charuco import CharucoConfig as BoardConfig
 from stereo_calib.utils.depth_surface import depth_surface
 
 BOARD_IDS = (11, 18, 58, 51)
-
-
-def make_board():
-    c = BoardConfig
-    return cv2.aruco.CharucoBoard((c.SQUARES_HORIZONTALLY, c.SQUARES_VERTICALLY),
-                                 c.SQUARE_LENGTH, c.MARKER_LENGTH,
-                                 cv2.aruco.getPredefinedDictionary(c.ARUCO_DICT))
 
 
 def load_image(path):
@@ -113,31 +107,6 @@ class ImagePairs:
         return frame["id"], eyes, frame if measured else None
 
 
-def calibration_camera(k, d, size):
-    return dict(camera_matrix=k.tolist(), dist_coeffs=d.tolist(), image_width=size[0], image_height=size[1])
-
-
-def solve_board(views, size, board):
-    points = board.getChessboardCorners()
-    obj, left, right = zip(*[
-        (points[list(ids)], np.float32(l), np.float32(r)) for ids, l, r in views
-    ])
-    _, k1, d1, r1, t1 = cv2.calibrateCamera(obj, left, size, None, None)
-    _, k2, d2, r2, t2 = cv2.calibrateCamera(obj, right, size, None, None)
-    rms, _, _, _, _, rot, t, e, f = cv2.stereoCalibrate(
-        obj, left, right, k1, d1, k2, d2, size, flags=cv2.CALIB_FIX_INTRINSIC)
-    if not np.isfinite(rms) or rms > 3 or not .001 < np.linalg.norm(t) < 2:
-        raise ValueError("Calibration rejected; collect sharper pairs at more varied poses")
-    cameras = []
-    for k, d, rvecs, tvecs in [(k1, d1, r1, t1), (k2, d2, r2, t2)]:
-        camera = calibration_camera(k, d, size)
-        camera.update(rotation_vectors=[v.tolist() for v in rvecs], translation_vectors=[v.tolist() for v in tvecs])
-        cameras.append(camera)
-    return dict(left_camera_calibration_data=cameras[0], right_camera_calibration_data=cameras[1],
-                rot=rot.tolist(), trans=t.tolist(), rms_stereo_reprojection_error=float(rms),
-                essential_matrix=e.tolist(), fundamental_matrix=f.tolist())
-
-
 def map_visual(values):
     valid = np.isfinite(values) & (values > 0)
     lo, hi = np.percentile(values[valid], [2, 98]) if valid.any() else (0., 1.)
@@ -189,6 +158,7 @@ class MeasurementSession:
         accepted = result is not None and reason is None
         entry = dict(seq=sequence, accepted=accepted, reason=reason,
                      rms=result["joint_reprojection_rms_px"] if result else None,
+                     sigma=result["random_uncertainty_mm"] if accepted else None,
                      length=result["length_mm"] if accepted else None,
                      width=result["width_mm"] if accepted else None)
         self.frames.append(entry)
@@ -268,7 +238,9 @@ class StereoPipeline:
                  *, las2_width=480, cpu_threads=2, measurement_mode="board"):
         self.temp = temp
         self.board = make_board()
-        self.detector = cv2.aruco.CharucoDetector(self.board)
+        marker_params = cv2.aruco.DetectorParameters()
+        marker_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.detector = cv2.aruco.CharucoDetector(self.board, detectorParams=marker_params)
         self.data = self.rig = self.maps = self.matcher = self.las2 = None
         self.las2_path, self.target = las2, target
         self.measurement_mode = measurement_mode
@@ -377,7 +349,8 @@ class StereoPipeline:
             reason = "当前帧的清单没有提供两目角点或检测框。"
         else:
             method = "标定板四角"
-            reference = [round(cells * BoardConfig.SQUARE_LENGTH * 1000, 3) for cells in (7, 4)]
+            square = (self.data.get("live_quality") or {}).get("square_length_mm", BoardConfig.SQUARE_LENGTH * 1000)
+            reference = [round(cells * square, 3) for cells in (7, 4)]
             specs = None
             if all(all(k in eye for k in BOARD_IDS) for eye in detected):
                 specs = [{"corners_px": [eye[k] for k in BOARD_IDS]} for eye in detected]

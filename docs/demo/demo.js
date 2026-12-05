@@ -355,6 +355,8 @@
     }
     setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
     setText('measure-rms', number(d.rms));
+    get('measure-uncertainty').hidden = !d.sigma;
+    setText('measure-sigma', d.sigma ? d.sigma.map(value => number(value)).join(' / ') : '—');
     const precise = d.precise;
     setText('precise-size', precise ? number(precise.length) + ' × ' + number(precise.width) : '—');
     setText('precise-count', precise ?
@@ -448,6 +450,7 @@
   function startLive() {
     get('live-controls').hidden = false;
     get('live-calibration').hidden = false;
+    get('auto-calibration').hidden = false;
     get('live-reference').hidden = false;
     get('live-precise').hidden = false;
     document.body.classList.add('live-mode');
@@ -462,7 +465,7 @@
       p.className = 'notice live-stage-message';
       section.insertBefore(p, section.querySelector('.layout'));
     });
-    let version = -1, packet;
+    let version = -1, packet, squareInitialized = false;
     radios('cloud-source-mode').forEach(input => input.addEventListener('change', drawLive));
     async function poll() {
       try {
@@ -486,12 +489,29 @@
           setText('live-pause', paused ? '继续' : '暂停');
           get('live-cal-download').hidden = !packet.hasCalibration;
           get('live-cloud-source').hidden = !modelEnabled;
-          document.querySelector('[data-live-action="capture"]').disabled = !liveFrame;
-          document.querySelector('[data-live-action="solve"]').disabled = packet.sampleCount < 8;
           const trackingTab = trackingEnabled && currentStage === 'measurement';
           if (revised || (changed && !neuralStage() && !trackingTab) ||
               (currentStage === 'measurement' && !trackingTab && !liveFrame?.stages.measurement)) drawLive();
           source('live-message', packet.message);
+          const auto = packet.autoCalibration;
+          const busy = auto.phase === 'collecting' || auto.phase === 'solving';
+          if (!squareInitialized) {
+            get('auto-square-mm').value = auto.squareMm;
+            squareInitialized = true;
+          }
+          get('auto-start').disabled = busy || paused || !liveFrame;
+          get('auto-cancel').hidden = !busy;
+          get('auto-square-mm').disabled = busy;
+          document.querySelector('[data-live-action="capture"]').disabled = busy || !liveFrame;
+          document.querySelector('[data-live-action="solve"]').disabled = busy || packet.sampleCount < 8;
+          document.querySelector('[data-live-action="clear"]').disabled = busy;
+          get('auto-progress').max = Math.max(auto.collected, auto.required);
+          get('auto-progress').value = auto.collected;
+          setText('auto-count', `${auto.collected} / ${auto.required} 对`);
+          setText('auto-hint', auto.hint || '横跨几格量出总长，再除以格数。把标定板放到双目视野内并缓慢移动。');
+          get('auto-quality').hidden = !auto.quality;
+          setText('auto-rms', number(auto.quality?.heldout_transfer_rms_px, 3));
+          setText('auto-vertical', number(auto.quality?.heldout_vertical_p95_px, 3));
         }
         setText('live-frame', liveFrame ?
           `#${liveFrame.sequence} · ${liveFrame.id} · ${liveFrame.timeMs} ms${paused ? ' · 已暂停' : ''}` :
@@ -526,11 +546,11 @@
       }
       pollOutput();
     }
-    async function control(action) {
+    async function control(action, extra = {}) {
       try {
         const response = await fetch('/api/control', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, sequence: liveFrame?.sequence })
+          body: JSON.stringify({ action, sequence: liveFrame?.sequence, ...extra })
         });
         if (!response.ok) throw new Error((await response.json()).error);
         if (action === 'solve') source('live-message', '正在求解标定…');
@@ -539,6 +559,13 @@
       }
     }
     get('live-pause').addEventListener('click', () => control(paused ? 'resume' : 'pause'));
+    get('auto-start').addEventListener('click', () => {
+      const square = get('auto-square-mm');
+      if (square.reportValidity() && Number.isFinite(square.valueAsNumber)) {
+        control('auto_start', { squareMm: square.valueAsNumber });
+      }
+    });
+    get('auto-cancel').addEventListener('click', () => control('auto_cancel'));
     document.querySelectorAll('[data-live-action]').forEach(button => {
       button.addEventListener('click', () => control(button.dataset.liveAction));
     });

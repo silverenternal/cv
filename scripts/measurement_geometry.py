@@ -138,11 +138,20 @@ def fit_rectangle(rig, left, right):
     pix = rig.projections(fitted)
     dist = np.linalg.norm(pix - observed, axis=-1)
     side_mm = sorted(pose[6:] * 1000, reverse=True)
+    _, final_jac = rectangle_linearization(rig, pose, observed)
+    _, singular, axes = np.linalg.svd(final_jac, full_matrices=False)
+    uncertainty = None
+    if singular[-1] > singular[0] * 1e-9:
+        sigma_px = max(.15, float(np.sqrt(np.sum(dist ** 2) / 8)))
+        variances = ((axes[:, 6:] / singular[:, None]) ** 2).sum(axis=0)
+        order = np.argsort(-pose[6:])
+        uncertainty = (1000 * sigma_px * np.sqrt(variances[order])).tolist()
     return {
         "length_mm": float(side_mm[0]), "width_mm": float(side_mm[1]),
         "min_ray_angle_deg": float(angles.min()),
         "joint_reprojection_rms_px": float(np.sqrt(np.mean(dist**2))),
         "worst_corner_error_px": float(dist.max()),
+        "random_uncertainty_mm": uncertainty,
         "triangulated_opposite_sides_mm": (sides * 1000).tolist(),
         "fitted_corners_left_camera_mm": (fitted * 1000).tolist(),
         "projected_corners_px": pix.tolist(),

@@ -12,6 +12,7 @@ from time import monotonic, perf_counter
 from urllib.parse import parse_qs, urlsplit
 
 from live_pipeline import ROOT, ImagePairs, Simulation, StereoPipeline, TrackedMeasurement, cv2, make_board, np, read_json
+from auto_calibration import AutoCalibration, CalibrationQualityError, solve_validated
 from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 
 DOCS = ROOT / "docs"
@@ -137,22 +138,30 @@ class Workbench:
         self.model = LatestTask(self.lock, self.stop, self.predict_depth) if pipeline.las2_path else None
         self.tracker = LatestTask(self.lock, self.stop, tracker) if tracker else None
         self.tasks = [task for task in (self.model, self.tracker) if task is not None]
+        quality = (pipeline.data or {}).get("live_quality")
+        square_mm = quality["square_length_mm"] if quality else round(pipeline.board.getSquareLength() * 1000, 4)
+        self.auto = AutoCalibration(square_mm)
+        self.auto.quality = quality
+        self.auto_status = self.auto.snapshot()
+        self.calibration_task = LatestTask(self.lock, self.stop, self.solve_auto)
+        self.calibration_version = 0
+        self.workers = [*self.tasks, self.calibration_task]
         self.measurement_epoch = 0
-        self.actions = ("pause", "resume", "capture", "clear", "solve", "reset_measurement")
+        self.actions = ("pause", "resume", "capture", "clear", "solve", "reset_measurement", "auto_start", "auto_cancel")
         self.thread = Thread(target=self.run, daemon=True)
 
     def start(self):
-        for task in self.tasks:
+        for task in self.workers:
             task.thread.start()
         self.thread.start()
 
     def close(self):
         self.stop.set()
-        for task in self.tasks:
+        for task in self.workers:
             with task.ready:
                 task.ready.notify()
         self.thread.join(2)
-        for task in self.tasks:
+        for task in self.workers:
             task.thread.join(2)
 
     def snapshot(self, since):
@@ -161,7 +170,7 @@ class Workbench:
                 return None
             return dict(version=self.version, frame=self.frame, message=self.message, paused=self.paused,
                         source=self.source.label, sampleCount=len(self.pipeline.views), modelEnabled=self.model is not None,
-                        trackingEnabled=self.tracker is not None,
+                        trackingEnabled=self.tracker is not None, autoCalibration=self.auto_status,
                         hasCalibration="rms_stereo_reprojection_error" in (self.pipeline.data or {}))
 
     def model_snapshot(self, since):
@@ -171,19 +180,73 @@ class Workbench:
         return self.tracker.snapshot(since) if self.tracker else None
 
     def enqueue(self, request):
-        name, sequence = request.get("action"), request.get("sequence")
-        if name not in self.actions or (name == "capture" and type(sequence) is not int):
+        name = request.get("action")
+        payload = request.get("squareMm") if name == "auto_start" else request.get("sequence")
+        if name not in self.actions or (name == "capture" and type(payload) is not int):
             raise ValueError("Invalid command")
+        if name == "auto_start" and (type(payload) not in (int, float) or not 5 <= payload <= 100):
+            raise ValueError("棋盘格边长须在 5–100 mm。")
         with self.lock:
             if len(self.commands) >= 8:
                 raise ValueError("Too many queued commands")
-            self.commands.append((name, sequence))
+            self.commands.append((name, payload))
+
+    def use_calibration(self, data):
+        with self.lock:
+            self.frame = None
+            self.meshes.clear()
+            for task in self.tasks:
+                task.invalidate(clear=True)
+        if self.output:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                             dir=self.output.parent) as stream:
+                staging = Path(stream.name)
+            try:
+                staging.write_text(json.dumps(data, allow_nan=False, indent=2), encoding="utf-8")
+                staging.replace(self.output)
+            finally:
+                staging.unlink(missing_ok=True)
+
+    @staticmethod
+    def solve_auto(views, size, square_mm):
+        try:
+            return {"data": solve_validated(views, size, square_mm)}, None
+        except CalibrationQualityError as exc:
+            return {"failure": str(exc), "quality": exc.quality}, None
+
+    def finish_auto(self):
+        packet = self.calibration_task.snapshot(self.calibration_version)
+        if packet is None:
+            return
+        self.calibration_version = packet["version"]
+        if self.auto.phase != "solving":
+            return
+        result = packet["frame"]
+        if packet["error"]:
+            self.auto.rejected(packet["error"])
+        elif result.get("failure"):
+            self.auto.rejected(result["failure"], result["quality"])
+        else:
+            try:
+                self.pipeline.configure(result["data"])
+            except API_ERRORS as exc:
+                self.auto.rejected(str(exc))
+            else:
+                self.auto.phase, self.auto.hint = "applied", "留出帧验证通过，新标定已应用到深度与测量。"
+                self.auto.quality = result["data"]["live_quality"]
+                try:
+                    self.use_calibration(self.pipeline.data)
+                except OSError as exc:
+                    self.auto.hint += f" 保存失败：{exc}。仍可从页面下载。"
+        with self.lock:
+            self.auto_status = self.auto.snapshot()
+            self.version += 1
 
     def apply_commands(self):
         with self.lock:
             pending = list(self.commands)
             self.commands.clear()
-        for name, sequence in pending:
+        for name, payload in pending:
             try:
                 if name in ("pause", "resume"):
                     with self.lock:
@@ -192,7 +255,7 @@ class Workbench:
                             task.invalidate()
                     msg = ""
                 elif name == "capture":
-                    sample = next((s for seq, *s in self.samples if seq == sequence), None)
+                    sample = next((s for seq, *s in self.samples if seq == payload), None)
                     if sample is None:
                         raise ValueError("Frame has expired; capture the current frame")
                     self.pipeline.capture(*sample)
@@ -200,6 +263,15 @@ class Workbench:
                 elif name == "clear":
                     self.pipeline.views.clear()
                     msg = "已清空待标定样本"
+                elif name in ("auto_start", "auto_cancel"):
+                    with self.lock:
+                        self.calibration_task.invalidate(clear=True)
+                        self.calibration_version = self.calibration_task.version
+                    if name == "auto_start":
+                        self.auto.start(payload, perf_counter())
+                    else:
+                        self.auto.cancel()
+                    msg = ""
                 elif name == "reset_measurement":
                     self.pipeline.reset_measurement()
                     self.measurement_epoch += 1
@@ -214,31 +286,27 @@ class Workbench:
                 else:
                     data = self.pipeline.solve()
                     with self.lock:
-                        self.frame = None
-                        self.meshes.clear()
-                        for task in self.tasks:
-                            task.invalidate(clear=True)
-                    calibration = json.dumps(data, allow_nan=False, indent=2)
-                    if self.output:
-                        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
-                                                         dir=self.output.parent) as stream:
-                            staging = Path(stream.name)
-                            stream.write(calibration)
-                        try:
-                            staging.replace(self.output)
-                        finally:
-                            staging.unlink(missing_ok=True)
+                        self.calibration_task.invalidate(clear=True)
+                        self.calibration_version = self.calibration_task.version
+                    self.auto.cancel("")
+                    self.use_calibration(data)
                     msg = f"已应用新标定 · RMS {data['rms_stereo_reprojection_error']:.3f} px"
             except API_ERRORS as exc:
                 msg = str(exc)
             with self.lock:
                 self.message = msg
+                self.auto_status = self.auto.snapshot()
                 self.version += 1
 
     def run(self):
         while not self.stop.is_set():
             tick = monotonic()
             self.apply_commands()
+            self.finish_auto()
+            if self.auto.expire(perf_counter()):
+                with self.lock:
+                    self.auto_status = self.auto.snapshot()
+                    self.version += 1
             if not self.paused:
                 try:
                     pair = self.source.read(self.sequence + 1)
@@ -268,6 +336,7 @@ class Workbench:
         self.samples.append((seq, detected, eyes[0].shape[1::-1]))
         calibration, rectified = pipeline.calibration_view(eyes, detected)
         stages = {"calibration": calibration}
+        submit_auto = self.auto.observe(detected, eyes, start)
         errors = {}
         mesh = None
         if rectified is not None:
@@ -292,7 +361,10 @@ class Workbench:
             if mesh is not None and len(mesh[2]):
                 self.meshes.append((seq, mesh))
             self.frame = next_frame
+            self.auto_status = self.auto.snapshot()
             self.version += 1
+            if submit_auto:
+                self.calibration_task.offer(tuple(self.auto.views), self.auto.size, self.auto.square_mm)
             if self.model and rectified is not None:
                 self.model.offer(seq, frame_id, pipeline.revision, pipeline.data, eyes)
             if self.tracker:

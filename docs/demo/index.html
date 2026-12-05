@@ -41,6 +41,19 @@
     <p class="lead">对比校正前后的同名角点，水平虚线标出左目角点所在的图像行。</p>
     <div class="layout">
       <div class="panel">
+        <div id="auto-calibration" class="auto-calibration" hidden>
+          <div class="controls">
+            <label for="auto-square-mm">实测格边长（mm）</label>
+            <input id="auto-square-mm" type="number" min="5" max="100" step="any" value="25">
+            <button id="auto-start" type="button" disabled>开始自动标定</button>
+            <button id="auto-cancel" type="button" hidden>取消</button>
+          </div>
+          <div class="auto-progress">
+            <progress id="auto-progress" max="16" value="0" aria-label="自动标定采集进度"></progress>
+            <span id="auto-count" class="mono"></span>
+          </div>
+          <p id="auto-hint" class="source" role="status"></p>
+        </div>
         <div id="live-calibration" class="controls" hidden>
           <button data-live-action="capture" disabled>采集当前帧</button>
           <button data-live-action="solve" disabled>求解并应用标定</button>
@@ -60,6 +73,8 @@
         <div class="metric"><dt>所选角点纵向偏差 |Δy|</dt><dd><output id="cal-vertical">—</output> <small>px</small></dd></div>
         <div><dt>相机基线</dt><dd><output id="cal-base">—</output> <small>mm</small></dd></div>
         <div><dt>标定重投影 RMS</dt><dd><output id="cal-rms">—</output> <small>px</small></dd></div>
+        <div id="auto-quality" hidden><dt>留出帧双向重投影 RMS</dt><dd><output id="auto-rms">—</output> <small>px</small></dd>
+          <dt>留出帧纵向差 P95</dt><dd><output id="auto-vertical">—</output> <small>px</small></dd></div>
       </dl><p>理想校正使同名点落在同一行。换一个角点，可以检查图像其他位置的残余偏差。</p></aside>
     </div>
   </section>
@@ -130,6 +145,7 @@
       <aside class="panel readout"><h3 id="measure-readout-title">中位图与重复性</h3><dl>
         <div class="metric"><dt>直接拟合的长 × 宽</dt><dd class="compact"><output id="measure-size">—</output> <small>mm</small></dd></div>
         <div><dt>边缘拟合 RMS</dt><dd><output id="measure-rms">—</output> <small>px</small></dd></div>
+        <div id="measure-uncertainty" hidden><dt>单帧尺寸随机不确定度（1σ）</dt><dd class="compact"><output id="measure-sigma">—</output> <small>mm</small></dd></div>
         <div><dt>所选统计量的帧间样本标准差</dt><dd><output id="measure-sd">—</output> <small>mm</small></dd></div>
         <div id="live-precise" hidden><dt>多帧联合尺寸</dt><dd class="compact"><output id="precise-size">—</output> <small>mm</small></dd>
           <p id="precise-count"></p><button data-live-action="reset_measurement" type="button">开始新一组</button></div>

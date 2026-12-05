@@ -149,3 +149,11 @@ input[type=range] { width: clamp(72px,8vw,132px); accent-color: var(--teal); min
 .tracker-status strong { color: var(--ink); }
 .tracker-status[data-state="accepted"] #track-state { color: #176257; }
 #track-frame { margin-left: auto; }
+.auto-calibration { background: #edf4ed; border-bottom: 1px solid var(--line); }
+.auto-calibration .controls { padding-bottom: 8px; }
+#auto-square-mm { width: 6rem; padding: 6px 8px; }
+#auto-start { color: #fff; background: #1d5950; border-color: #1d5950; }
+#auto-start:disabled { opacity: .65; }
+.auto-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 0 20px 8px; }
+.auto-progress progress { flex: 1 1 160px; accent-color: #1d5950; }
+.auto-calibration .source { margin: 0; }
