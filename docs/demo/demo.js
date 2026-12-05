@@ -352,7 +352,7 @@
       setText('track-id', track.id ? `${track.label} · #${track.id}` : track.label);
       const sourceName = track.source === 'flow' ? '光流跟踪' : 'YOLO 检测';
       setText('track-frame', `#${d.seq} · ${sourceName} · ${d.timeMs} ms`);
-      const states = {tracking: d.accepted ? '测量通过' : '已追踪 · 尺寸未通过',
+      const states = {tracking: d.accepted ? '测量通过' : d.pendingFusion ? '已追踪 · 等待深度' : '已追踪 · 尺寸未通过',
         waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',
         ambiguous: '候选有歧义', appearance_mismatch: '两目外观不一致',
         identity_mismatch: '目标身份待确认', lost: '目标暂时丢失'};
@@ -379,6 +379,10 @@
       if (overlay.getAttribute('src') !== d.overlay) overlay.src = d.overlay;
     }
     setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
+    setText('measure-size-label', d.neural ? '深度融合长 × 宽' : '直接拟合的长 × 宽');
+    source('measure-depth-check', d.neural && d.accepted ?
+      `模型帧 #${d.modelSequence} · ${d.depthSamples} 个深度点 · 平面离散 ${number(d.depthScatter)} mm` :
+      d.pendingFusion ? '正在等待同一目标的 LAS2-S 深度。' : '');
     setText('measure-rms', number(d.rms));
     get('measure-uncertainty').hidden = !d.sigma;
     setText('measure-sigma', d.sigma ? d.sigma.map(value => number(value)).join(' / ') : '—');
@@ -442,7 +446,8 @@
   }
 
   const liveMode = location.protocol !== 'file:' && new URLSearchParams(location.search).get('live') === '1';
-  let liveFrame, modelFrame, modelError, modelEnabled, trackFrame, trackError, trackingEnabled, paused = false, currentStage;
+  let liveFrame, modelFrame, modelError, modelEnabled, trackFrame, trackError, trackingEnabled, neuralMeasurement,
+    paused = false, currentStage;
   const tabs = [...document.querySelectorAll('[role=tab]')];
   function neuralStage() {
     return modelEnabled && (currentStage === 'inference' ||
@@ -467,8 +472,20 @@
       '等待当前标定下的 LAS2-S 输出…' : liveFrame?.errors[currentStage]) ??
       (data ? '当前帧没有有效的米制三维点。' : '等待后台处理下一对图像…');
     if (available) {
-      const payload = neural && currentStage === 'inference' ?
+      let payload = neural && currentStage === 'inference' ?
         {...data, source: `模型帧 #${modelFrame.sequence} · ${modelFrame.id} · ${data.source}`} : data;
+      if (tracking && neuralMeasurement) {
+        const validTrack = data.tracking.state === 'tracking' && data.accepted;
+        const fused = validTrack && matchingModel && modelFrame.fused?.trackId === data.tracking.id &&
+          modelFrame.sequence <= data.seq ? modelFrame.fused : null;
+        payload = {...data, ...fused, seq: data.seq, neural: true, method: 'YOLOv8n + LAS2-S 深度融合',
+          accepted: Boolean(fused?.accepted), length: fused?.length, width: fused?.width,
+          sigma: fused?.sigma, rms: fused?.rms, precise: fused?.precise, frames: fused?.frames ?? [],
+          edgeSamples: fused?.edgeSamples, preciseCount: fused?.preciseCount ?? 0,
+          modelSequence: fused?.seq, depthSamples: fused?.samples, depthScatter: fused?.scatterMm,
+          pendingFusion: validTrack && !fused && !modelError,
+          reason: data.reason || modelError || fused?.reason};
+      }
       (currentStage === 'measurement' ? liveMeasurement : stages[currentStage])(payload);
     }
   }
@@ -506,12 +523,14 @@
           lastView = view;
           const changed = liveFrame?.sequence !== packet.frame?.sequence;
           const revised = liveFrame?.revision !== packet.frame?.revision || modelEnabled !== packet.modelEnabled ||
-            trackingEnabled !== packet.trackingEnabled ||
+            trackingEnabled !== packet.trackingEnabled || neuralMeasurement !== packet.neuralMeasurement ||
             liveFrame?.calibrated !== packet.frame?.calibrated;
           liveFrame = packet.frame;
           modelEnabled = packet.modelEnabled;
           trackingEnabled = packet.trackingEnabled;
-          setText('measure-lead', trackingEnabled ?
+          neuralMeasurement = packet.neuralMeasurement;
+          setText('measure-lead', neuralMeasurement ?
+            'YOLO 持续追踪目标，尺寸来自同一目标的 LAS2-S 深度与原图边缘。' : trackingEnabled ?
             '追踪左右目中的同一目标，并用原图边缘和双目重投影持续估计长宽。' :
             '逐帧拟合双目观测中的同一三维矩形，记录通过的尺寸和被拒绝的帧。');
           paused = packet.paused;
@@ -553,18 +572,24 @@
       }
       setTimeout(poll, document.hidden ? 350 : 90);
     }
-    function pollBackground(path, enabled, visible, apply) {
-      let latestVersion = -1;
+    function pollBackground(path, enabled, visible, apply, getView = () => '') {
+      let latestVersion = -1, lastView;
       async function pollOutput() {
         if (enabled() && visible()) {
           try {
-            const response = await fetch(`${path}?since=${latestVersion}`, {signal: AbortSignal.timeout(2500)});
+            const view = getView();
+            const query = view ? `&view=${view}` : '';
+            const response = await fetch(`${path}?since=${view === lastView ? latestVersion : -1}${query}`,
+              {signal: AbortSignal.timeout(2500)});
             if (!response.ok) throw new Error(response.statusText);
             if (response.status !== 204) {
               const packet = await response.json();
               latestVersion = packet.version;
-              apply(packet.frame, packet.error);
-              if (visible()) drawLive();
+              lastView = view;
+              if (view === getView()) {
+                apply(packet.frame, packet.error);
+                if (visible()) drawLive();
+              }
             }
           } catch {
             latestVersion = -1;
@@ -600,8 +625,11 @@
       button.addEventListener('click', () => control(button.dataset.liveAction));
     });
     poll();
-    pollBackground('/api/model', () => modelEnabled, neuralStage,
-      (frame, error) => { modelFrame = frame; modelError = error; });
+    function modelView() {
+      return neuralMeasurement && currentStage === 'measurement' ? 'fused' : neuralStage() ? currentStage : '';
+    }
+    pollBackground('/api/model', () => modelEnabled, () => Boolean(modelView()),
+      (frame, error) => { modelFrame = frame; modelError = error; }, modelView);
     pollBackground('/api/tracking', () => trackingEnabled, () => currentStage === 'measurement',
       (frame, error) => { trackFrame = frame; trackError = error; });
   }

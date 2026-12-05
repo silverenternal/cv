@@ -16,6 +16,7 @@ import numpy as np
 from auto_calibration import make_board, solve_board
 from measurement import RejectedFit, fit_views, load_view, measurement_overlay, read_json
 from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
+from neural_measurement import StereoObservation
 from stereo_tracking import StereoFlow, StereoTrack, YoloDetector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,7 +166,7 @@ class MeasurementSession:
         self.observations = {}
         self.precise = None
 
-    def measure(self, sequence, frame_id, eyes, rig, specs, target, base, missing_reason, *, draw_roi=True):
+    def measure(self, sequence, frame_id, eyes, rig, specs, target, base, missing_reason, *, draw_roi=True, collect=True):
         views, result, reason = None, None, None
         if specs is None or rig is None:
             reason = missing_reason
@@ -186,8 +187,9 @@ class MeasurementSession:
                      edgeSamples=result.get("edge_samples", 0) if accepted else 0,
                      length=result["length_mm"] if accepted else None,
                      width=result["width_mm"] if accepted else None)
-        self.frames.append(entry)
-        if accepted and frame_id not in self.observations:
+        if collect:
+            self.frames.append(entry)
+        if collect and accepted and frame_id not in self.observations:
             self.observations[frame_id] = dimension_observation(result, left, right)
             if len(self.observations) > 8:
                 self.observations.pop(next(iter(self.observations)))
@@ -197,8 +199,9 @@ class MeasurementSession:
                 self.precise = None
         overlay = (measurement_overlay(views, (left, right), result, accepted, draw_roi=draw_roi)
                    if result else np.hstack(eyes))
+        observation = StereoObservation(left, right, result) if accepted and not collect else None
         return dict(**entry, frames=list(self.frames), precise=self.precise,
-                    preciseCount=len(self.observations)), overlay
+                    preciseCount=len(self.observations)), overlay, observation
 
 
 class TrackedMeasurement:
@@ -212,12 +215,13 @@ class TrackedMeasurement:
         "lost": "当前目标暂时丢失，等待重新匹配。",
     }
 
-    def __init__(self, weights, target, detect_every=3):
+    def __init__(self, weights, target, detect_every=3, *, neural=False):
         self.weights, self.target = weights, target
         self.detector = self.scope = None
         self.track = StereoTrack()
         self.flow = StereoFlow(detect_every)
         self.session = MeasurementSession()
+        self.neural = neural
 
     def target_roi(self, detection, image):
         x1, y1, x2, y2 = detection.box
@@ -227,7 +231,7 @@ class TrackedMeasurement:
                                      xyxy=[max(0, x1 - margin), max(0, y1 - margin),
                                            min(width, x2 + margin), min(height, y2 + margin)])])
 
-    def __call__(self, sequence, frame_id, revision, epoch, timestamp, eyes, rig, rectification):
+    def __call__(self, sequence, frame_id, revision, epoch, timestamp, eyes, rig, rectification, calibration=None):
         start = perf_counter()
         scope = (revision, epoch)
         if scope != self.scope:
@@ -256,8 +260,9 @@ class TrackedMeasurement:
         if pair is not None:
             chosen = [eye[index] for eye, index in zip(observations, pair)]
             specs = [self.target_roi(d, eye) for d, eye in zip(chosen, eyes)]
-        readout, overlay = self.session.measure(
-            sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state), draw_roi=False)
+        readout, overlay, observation = self.session.measure(
+            sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state),
+            draw_roi=False, collect=not self.neural)
         if readout["accepted"] and self.flow.detect_every > 1 and all(len(eye) == 1 for eye in observations):
             self.flow.remember(eyes, chosen, timestamp, gray=gray)
         else:
@@ -274,6 +279,9 @@ class TrackedMeasurement:
         result = dict(sequence=sequence, id=frame_id, revision=revision,
                       measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
                                        timeMs=round((perf_counter() - start) * 1000)))
+        if self.neural:
+            result["measurement"].update(length=None, width=None, sigma=None)
+            result["_fusion"] = observation
         return result, None
 
 
@@ -367,6 +375,9 @@ class StereoPipeline:
 
     def model_depth(self, eyes, calibration, revision):
         if self.las2 is None or self.model_revision != revision:
+            if not self.las2_path.is_file():
+                raise ValueError("缺少 LAS2-S 权重。Windows 运行 setup.ps1 -Inference CPU，"
+                                 "或通过 --las2 指定 LAS2_S.pth。")
             import torch
             from examples.run_lite_stereo_rocm import StereoDepth
             torch.set_num_threads(self.cpu_threads)
@@ -399,7 +410,7 @@ class StereoPipeline:
             if all(all(k in eye for k in BOARD_IDS) for eye in detected):
                 specs = [{"corners_px": [eye[k] for k in BOARD_IDS]} for eye in detected]
             reason = "两目均需看见板面角点 11、18、58、51。"
-        readout, overlay = self.measurements.measure(
+        readout, overlay, _ = self.measurements.measure(
             seq, frame_id, eyes, self.rig, specs, self.target, base, reason)
         return dict(**readout, overlay=PreviewImage(overlay, max_width=1920), reference=reference, method=method)
 
@@ -430,13 +441,15 @@ class StereoPipeline:
                     rms=self.data.get("rms_stereo_reprojection_error") if calibrated else None,
                     source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified
 
-    def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True):
+    def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True, on_depth=None):
         start = perf_counter()
         values = self.model_depth(*neural_input) if neural_input else self.classical(rectified)
         left, disp, p1, p2, forward_ms = values
         delta = disp - (p1[0, 2] - p2[0, 2])
         depth = np.full_like(disp, np.nan)
         np.divide(-1000 * p2[0, 3], delta, out=depth, where=np.isfinite(delta) & (disp > 0) & (delta > 0))
+        if on_depth is not None:
+            on_depth(depth, p1)
         label = "LAS2-S · CPU 推理" if neural_input else "SGBM · CPU 几何匹配"
         inference = make_depth_view(left, disp, depth, label, (perf_counter() - start) * 1000) if include_depth_view else None
         if forward_ms is not None:

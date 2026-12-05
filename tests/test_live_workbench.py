@@ -138,6 +138,7 @@ class LiveWorkbenchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             source = Simulation(StereoPipeline(Path(temp)).board)
             checkpoint = Path(temp) / "placeholder.pth"
+            checkpoint.touch()
             pipeline = StereoPipeline(Path(temp), source.calibration, las2=checkpoint,
                                       las2_width=320, cpu_threads=4)
             _, eyes, _ = source.read(1)

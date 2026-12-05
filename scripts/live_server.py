@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from live_pipeline import (ROOT, ImagePairs, Simulation, StereoPipeline, TrackedMeasurement,
                            cv2, encode_preview, make_board, np, read_json)
 from auto_calibration import AutoCalibration, CalibrationQualityError, solve_validated
+from neural_measurement import NeuralMeasurement
 from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 
 DOCS = ROOT / "docs"
@@ -76,9 +77,10 @@ class LiveCamera:
 class LatestTask:
     """A background processor with one pending job and versioned results."""
 
-    def __init__(self, lock, stopped, process):
+    def __init__(self, lock, stopped, process, on_publish=None):
         self.ready = Condition(lock)
         self.stopped, self.process = stopped, process
+        self.on_publish = on_publish
         self.job = self.frame = self.error = None
         self.meshes = deque(maxlen=2)
         self.version = self.generation = 0
@@ -122,6 +124,8 @@ class LatestTask:
                     continue
                 if mesh is not None and len(mesh[2]):
                     self.meshes.append((frame["sequence"], mesh))
+                if frame is not None and self.on_publish is not None:
+                    self.on_publish(frame, args)
                 self.frame, self.error = frame, error
                 self.version += 1
             if error:
@@ -136,8 +140,11 @@ class Workbench:
         self.commands, self.samples, self.meshes = deque(), deque(maxlen=12), deque(maxlen=3)
         self.version, self.sequence = 0, 0
         self.frame, self.message, self.paused = None, "", False
+        self.neural_measurement = NeuralMeasurement() if pipeline.measurement_mode == "neural" else None
+        self.model_preview_until = 0.
         self.model = LatestTask(self.lock, self.stop, self.predict_depth) if pipeline.las2_path else None
-        self.tracker = LatestTask(self.lock, self.stop, tracker) if tracker else None
+        self.tracker = LatestTask(self.lock, self.stop, tracker,
+                                  self.offer_tracked_depth if self.neural_measurement else None) if tracker else None
         self.tasks = [task for task in (self.model, self.tracker) if task is not None]
         quality = (pipeline.data or {}).get("live_quality")
         square_mm = quality["square_length_mm"] if quality else round(pipeline.board.getSquareLength() * 1000, 4)
@@ -176,10 +183,18 @@ class Workbench:
             return dict(version=self.version, frame=frame, message=self.message, paused=self.paused,
                         source=self.source.label, sampleCount=len(self.pipeline.views), modelEnabled=self.model is not None,
                         trackingEnabled=self.tracker is not None, autoCalibration=self.auto_status,
+                        neuralMeasurement=self.neural_measurement is not None,
                         hasCalibration="rms_stereo_reprojection_error" in (self.pipeline.data or {}))
 
-    def model_snapshot(self, since):
-        return self.model.snapshot(since) if self.model else None
+    def model_snapshot(self, since, view=None):
+        if self.model and self.neural_measurement and view in (None, "cloud", "inference"):
+            with self.lock:
+                self.model_preview_until = monotonic() + 2.
+        packet = self.model.snapshot(since) if self.model else None
+        if packet is not None and packet["frame"] is not None and view is not None:
+            frame = packet["frame"]
+            packet["frame"] = {k: frame[k] for k in ("sequence", "id", "revision", "timeMs", view) if k in frame}
+        return packet
 
     def tracking_snapshot(self, since):
         return self.tracker.snapshot(since) if self.tracker else None
@@ -283,6 +298,8 @@ class Workbench:
                     with self.lock:
                         if self.tracker:
                             self.tracker.invalidate(clear=True)
+                        if self.model and self.neural_measurement:
+                            self.model.invalidate(clear=True)
                         if self.frame:
                             stages = dict(self.frame["stages"])
                             stages.pop("measurement", None)
@@ -325,11 +342,31 @@ class Workbench:
                             self.version += 1
             self.stop.wait(max(.015, self.interval - (monotonic() - tick)))
 
-    def predict_depth(self, sequence, frame_id, revision, calibration, eyes):
+    def offer_tracked_depth(self, frame, args):
+        sequence, frame_id, revision, epoch, _, eyes, rig, _, calibration = args
+        observation = frame.pop("_fusion", None)
+        track = frame["measurement"]["tracking"]
+        if self.model is not None and rig is not None and (observation is not None or monotonic() < self.model_preview_until):
+            self.model.offer(sequence, frame_id, revision, calibration, eyes,
+                             (epoch, track["id"], rig, observation))
+
+    def predict_depth(self, sequence, frame_id, revision, calibration, eyes, fusion=None):
         start = perf_counter()
+        fused = None
+        on_depth = None
+        if fusion is not None:
+            epoch, target_id, rig, observation = fusion
+
+            def on_depth(depth, projection):
+                nonlocal fused
+                rotation = np.asarray(calibration["left_camera_rectification_transform"])
+                fused = self.neural_measurement.evaluate(
+                    sequence, frame_id, (revision, epoch, target_id), rig, observation, depth, projection, rotation)
+
+        options = {"on_depth": on_depth} if on_depth is not None else {}
         depth, cloud, mesh = self.pipeline.depth_and_cloud(
-            None, sequence, neural_input=(eyes, calibration, revision))
-        return dict(sequence=sequence, id=frame_id, revision=revision,
+            None, sequence, neural_input=(eyes, calibration, revision), **options)
+        return dict(sequence=sequence, id=frame_id, revision=revision, fused=fused,
                     timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud), mesh
 
     def process(self, frame_id, eyes, spec):
@@ -370,7 +407,7 @@ class Workbench:
             self.version += 1
             if submit_auto:
                 self.calibration_task.offer(tuple(self.auto.views), self.auto.size, self.auto.square_mm)
-            if self.model and rectified is not None:
+            if self.model and rectified is not None and self.neural_measurement is None:
                 self.model.offer(seq, frame_id, pipeline.revision, pipeline.data, eyes)
             if self.tracker:
                 rig = pipeline.rig if rectified is not None else None
@@ -379,7 +416,8 @@ class Workbench:
                     data = pipeline.data
                     params = (np.asarray(data["left_camera_rectification_transform"]),
                               np.asarray(data["right_camera_rectification_transform"]), pipeline.p1, pipeline.p2)
-                self.tracker.offer(seq, frame_id, pipeline.revision, self.measurement_epoch, start, eyes, rig, params)
+                self.tracker.offer(seq, frame_id, pipeline.revision, self.measurement_epoch,
+                                   start, eyes, rig, params, pipeline.data)
 
     def mesh(self, sequence, neural=False):
         if neural and self.model is None:
@@ -448,9 +486,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_error(400, "Unknown view")
                     return
                 snapshot = worker.snapshot(since, view)
+            elif path == "/api/model":
+                view = parse_qs(url.query).get("view", [None])[0]
+                if view not in (None, "cloud", "inference", "fused"):
+                    self.send_error(400, "Unknown model view")
+                    return
+                snapshot = worker.model_snapshot(since, view)
             else:
-                read = worker.model_snapshot if path == "/api/model" else worker.tracking_snapshot
-                snapshot = read(since)
+                snapshot = worker.tracking_snapshot(since)
             if snapshot is None:
                 self.send(b"", "application/json", 204)
             else:
@@ -520,8 +563,8 @@ def main():
     parser.add_argument("--yolo", type=Path, help="replace the default stereo-calib/models/yolov8n.onnx weights")
     parser.add_argument("--detect-every", type=int, choices=range(1, 7), default=3, metavar="1–6",
                         help="maximum pairs between YOLO detections during stable tracking (default: 3)")
-    parser.add_argument("--measurement", choices=("yolo", "board", "manifest"), default="yolo",
-                        help="measurement source (default: YOLOv8n detection and tracking)")
+    parser.add_argument("--measurement", choices=("neural", "yolo", "board", "manifest"), default="neural",
+                        help="measurement source (default: CPU LAS2-S + YOLOv8n + stereo edges)")
     parser.add_argument("--target", help="YOLO object class (default: keyboard)")
     parser.add_argument("--width", default=1280, type=int, help="camera width per eye")
     parser.add_argument("--height", default=720, type=int, help="camera height per eye")
@@ -540,9 +583,12 @@ def main():
     measurement = args.measurement
     if measurement == "manifest" and not args.manifest:
         parser.error("--measurement manifest requires --manifest")
-    if args.yolo and measurement != "yolo":
-        parser.error("--yolo requires --measurement yolo")
+    if args.yolo and measurement not in ("neural", "yolo"):
+        parser.error("--yolo requires --measurement neural or yolo")
     weights = args.yolo or ROOT / "stereo-calib/models/yolov8n.onnx"
+    las2 = args.las2
+    if las2 is None and measurement == "neural":
+        las2 = ROOT / "LiteAnyStereo/checkpoints/LAS2_S.pth"
     cv2.setNumThreads(2)
     cv2.ocl.setUseOpenCL(False)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
@@ -556,9 +602,10 @@ def main():
                 source = Simulation(make_board())
             data = read_json(args.calib) if args.calib else getattr(source, "calibration", None)
             target = args.target or getattr(source, "target", "keyboard")
-            pipeline = StereoPipeline(Path(temp), data, args.las2, target, las2_width=args.las2_width,
+            pipeline = StereoPipeline(Path(temp), data, las2, target, las2_width=args.las2_width,
                                       cpu_threads=args.cpu_threads, measurement_mode=measurement)
-            tracking = TrackedMeasurement(weights, target, args.detect_every) if measurement == "yolo" else None
+            tracking = (TrackedMeasurement(weights, target, args.detect_every, neural=measurement == "neural")
+                        if measurement in ("neural", "yolo") else None)
             worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz, tracking)
             worker.start()
             print(f"Stereo workbench: http://127.0.0.1:{server.server_port}/", flush=True)

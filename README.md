@@ -1,11 +1,11 @@
 # 双目视觉实验
 
-**实时工作台。** 从仓库根目录启动后端，再打开终端打印的本机地址。标定和 SGBM 点云随当前双目帧更新。高精度测量默认使用 YOLOv8n，前端显示左右目标框、统一追踪 ID、置信度和毫米读数。YOLO 与可选的 LAS2-S 深度各自标注输入帧号。可读取双目相机或本地同步图像。无模型的标定板演示用 `-Measurement board`（Windows）或 `--measurement board`（Linux）。在「双目标定」可启动自动采集、留出帧验证与参数应用。[自动标定和启动参数](docs/live.md)
+**实时工作台。** 从仓库根目录启动后端，再打开终端打印的本机地址。标定和 SGBM 点云随当前双目帧更新。高精度测量默认融合 YOLOv8n 追踪、LAS2-S 深度与双目边缘。前端分别标注实时目标框和已验证的模型尺寸所用帧号。可读取双目相机或本地同步图像。无模型的标定板演示用 `-Measurement board`（Windows）或 `--measurement board`（Linux）。Windows 的默认模型测量需先运行 `.\setup.ps1 -Inference CPU` 并按下表放置 YOLO ONNX 权重。在「双目标定」可自动采集、验证与应用参数。[自动标定和启动参数](docs/live.md)
 
 | 环境 | 首次准备后启动 |
 | --- | --- |
-| Windows PowerShell | `.\setup.ps1`，然后 `.\run.ps1 live` |
-| Linux | `bash prepare.sh stereo-calib`、`bash setup.sh --calib`，然后 `.venv-stereo/bin/python scripts/live_server.py` |
+| Windows PowerShell | `.\setup.ps1 -Inference CPU`，放置 YOLO ONNX 后运行 `.\run.ps1 live -UseCamera -Camera 0` |
+| Linux | 按[模型准备步骤](docs/live.md#模型与权重)安装 CPU 依赖并放置权重，再运行 `.venv-stereo/bin/python scripts/live_server.py --camera /dev/video0` |
 
 **离线归档**　下载仓库后双击 `docs/demo/index.html`。页面随附真实标定角点、带三角面的点云、已保存的键盘深度输出和逐帧测量记录，离线即可操作，无需 Python、权重或相机。Windows 也可用 `.\run.ps1 demo` 显示文件路径。[下载项目 ZIP](https://github.com/silverenternal/cv/archive/refs/heads/main.zip) · [演示文件](docs/demo/index.html) · [数据来源及单位](docs/demo/data-sources.md)
 

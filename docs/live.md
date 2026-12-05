@@ -1,6 +1,6 @@
 # 实时工作台
 
-工作台在本机浏览器里显示 Python 后端刚处理的同步图像。标定和当前 SGBM 网格随顶部帧号更新。默认的 YOLO 尺寸测量和可选的 LAS2-S 深度各自处理最新可用的双目图像，并在前端标明各自的输入帧号。暂停后可以检查或下载各自显示的网格。启动命令会在终端打印地址，默认是 `http://127.0.0.1:8765/`。用 Ctrl+C 退出。
+工作台在本机浏览器里显示 Python 后端刚处理的同步图像。标定和当前 SGBM 网格随顶部帧号更新。高精度测量默认由 YOLOv8n 追踪和 LAS2-S 深度融合组成。目标框和模型尺寸各自标明输入帧号。暂停后可以检查或下载各自显示的网格。启动命令会在终端打印地址，默认是 `http://127.0.0.1:8765/`。用 Ctrl+C 退出。
 
 ## 启动
 
@@ -31,9 +31,9 @@ bash setup.sh --calib
 | 已有相机标定 | `-Calib path/to/calibration_results.json` | `--calib path/to/calibration_results.json` |
 | 保存新标定 | `-SaveCalib runs/live-calibration.json` | `--save-calib runs/live-calibration.json` |
 
-相机默认采集 2560 × 720 拼接画面，前半为左目。不同分辨率可通过 Python 启动器的 `--width`、`--height` 设置单目尺寸。相机和本地图像均使用同分辨率且同焦距状态的标定。图片目录使用 `left/`、`right/`，相同文件名组成同步对并循环播放。清单使用和[测量工具](measurement.md)相同的格式，并为每一目提供 `image`。选择 `manifest` 模式时，测量按清单里的角点或检测框重新拟合。省略该模式会在清单图像上重新运行 YOLO。
+相机默认采集 2560 × 720 拼接画面，前半为左目。不同分辨率可通过 Python 启动器的 `--width`、`--height` 设置单目尺寸。相机和本地图像均使用同分辨率且同焦距状态的标定。图片目录使用 `left/`、`right/`，相同文件名组成同步对并循环播放。清单使用和[测量工具](measurement.md)相同的格式，并为每一目提供 `image`。选择 `manifest` 模式时，测量按清单里的角点或检测框重新拟合。省略该模式会在清单图像上重新运行 YOLO 和 LAS2-S。
 
-例如，在已放置 YOLO 权重的 Windows 环境中，使用相机或离线键盘双目图检测并追踪。两种输入各自使用对应的标定 JSON。
+例如，在 Windows 运行 `.\setup.ps1 -Inference CPU` 并放置 YOLO ONNX 权重后，使用相机或已有键盘双目图做默认深度融合测量。两种输入各自使用对应的标定 JSON。
 
 ```powershell
 .\run.ps1 live -UseCamera -Camera 0 -Calib runs/calib/calibration_results.json
@@ -57,12 +57,12 @@ bash setup.sh --calib
 
 1. **双目标定。** 原图角点持续检测。已有标定时可以切换校正前后，比较同名角点的纵向差。新相机可从原图开始，点击「开始自动标定」后按提示移动标定板。页面仍提供手动采集和求解。下载的 JSON 可交给项目的其他工具。
 2. **点云与模型。** 将米制深度反投影，改变视角、着色或切换三角面。默认显示当前帧的 SGBM 网格。启用模型后可切换到最近完成的 LAS2-S 网格。网格只连接相邻且距离足够近的有效点，深度范围为 0–4 m。暂停后可下载当前显示的 PLY。
-3. **深度学习推理。** 默认显示实时 SGBM 视差和深度。加载 LAS2-S 后，每次前向都使用最近可用的同步图像对，面板显示该帧的模型输入、结果与前向耗时。模型忙时只保留一对待处理图像。
-4. **尺寸与精度。** 默认使用 YOLOv8n 对左右原图分别检测，按校正后的极线、正视差及跨帧框重叠关联同一目标。前端用绿色实线画当前目标，左右目显示同一个追踪 ID 和置信度。黄色虚线是候选框。已匹配目标提供原图边缘搜索范围，通过双目拟合门槛才显示毫米尺寸。多帧联合结果最多使用同一追踪 ID 的八对全分辨率通过帧。单目遮挡或配对有歧义时暂停发布尺寸。目标丢失超过一秒后重新关联会分配新 ID，也可手动点「开始新一组」。输入量具读数可查看尺寸偏差。
+3. **深度学习推理。** 默认显示 LAS2-S 的同步图像、视差、深度与前向耗时。模型忙时只保留一对待处理图像。同一次前向同时提供目标面深度和模型点云。
+4. **尺寸与精度。** 默认使用 YOLOv8n 对左右原图分别检测，按校正后的极线、正视差及跨帧框重叠关联同一目标。前端用绿色实线画当前目标，左右目显示同一个追踪 ID 和置信度。黄色虚线是候选框。已匹配目标提供原图边缘搜索范围。LAS2-S 使用同一对图，在目标轮廓内部估计稳定深度平面。深度平面与双目边缘通过覆盖率、几何一致性和重投影检查后，才显示毫米尺寸。多帧尺寸取同一追踪 ID 最近八对以内通过融合检查的中位数。单目遮挡或配对有歧义时暂停发布尺寸。目标丢失超过一秒后重新关联会分配新 ID，也可手动点「开始新一组」。输入量具读数可查看尺寸偏差。
 
 ## 模型与权重
 
-**LAS2-S 深度。** Windows 用 `.\setup.ps1 -Inference CPU` 安装 CPU 运行时并下载 `LAS2_S.pth`。Linux 用 `bash prepare.sh LiteAnyStereo`、`bash setup.sh --torch-cpu`，再把权重放到 `LiteAnyStereo/checkpoints/LAS2_S.pth`。启动时附加 `-Las2 LiteAnyStereo/checkpoints/LAS2_S.pth` 或 `--las2 LiteAnyStereo/checkpoints/LAS2_S.pth`，推理只使用 CPU。[LAS2-S 权重](https://huggingface.co/tomtomtommi/LiteAnyStereoV2/resolve/main/LAS2_S.pth)
+**LAS2-S 深度。** Windows 用 `.\setup.ps1 -Inference CPU` 安装 CPU 运行时并下载 `LAS2_S.pth`。Linux 用 `bash prepare.sh LiteAnyStereo`、`bash setup.sh --torch-cpu`，再把权重放到 `LiteAnyStereo/checkpoints/LAS2_S.pth`。默认从该路径读取权重并使用 CPU。权重放在其他位置时用 `-Las2` 或 `--las2` 指定。[LAS2-S 权重](https://huggingface.co/tomtomtommi/LiteAnyStereoV2/resolve/main/LAS2_S.pth)
 
 **调节 CPU 延迟。** 工作台默认用宽度上限 480 px 和 2 个 PyTorch 线程。实时演示可先用 320 px 和 4 线程，在推理面板观察模型前向耗时，用窗口顶部的每帧用时判断整条处理链延迟。480 px 保留更多细边缘和小物体细节，也可设为 384 px 折中。以 1280 × 720 单目图为例，降到 320 px 后，模型填充后的输入从 480 × 288 变为 320 × 192，输入像素约减少 56%。实际延迟取决于 CPU 和线程设置。模型输入尺寸变化时会同步缩放内参，几何尺寸测量仍读取原分辨率的两目图像。
 
@@ -82,13 +82,13 @@ bash setup.sh --calib
 yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=False opset=12 device=cpu
 ```
 
-后端默认最多处理每秒三对几何帧。Windows 的 `-Hz` 和 Linux 的 `--hz` 可以提高到 10。YOLO 测量和 LAS2-S 各自更新，各保留一对待处理图像。实际帧率取决于 CPU 和模型分辨率。终端运行期间可用页面中的「暂停」冻结当前读数。更换标定时会清除旧参数生成的模型结果。
+后端默认最多处理每秒三对几何帧。Windows 的 `-Hz` 和 Linux 的 `--hz` 可以提高到 10。YOLO 追踪和 LAS2-S 各保留一对待处理图像。默认只把边缘通过筛选的目标帧送去融合，查看模型深度或 LAS2-S 网格时也会更新模型输出。实际帧率取决于 CPU 和模型分辨率。终端运行期间可用页面中的「暂停」冻结当前读数。更换标定时会清除旧参数生成的模型结果。
 
 这次联调使用模拟检测输出验证追踪 ID、双目配对、遮挡处理、前端框与毫米读数。真实模型帧率和实物绝对精度需要用对应双目相机和量具实测。
 
 ## 纯 CPU 演示
 
-启动时只接双目相机和标定文件，SGBM 提供点云，YOLO 负责测量目标。前端预览图最多 960 px 宽，标定、亚像素边缘和毫米拟合仍使用原分辨率。
+安装两种模型后，只需传入双目相机与标定文件。SGBM 提供快速点云，YOLO 实时更新目标框，默认尺寸使用 LAS2-S 融合结果。前端预览图最多 960 px 宽，标定与亚像素边缘拟合仍使用原分辨率。
 
 ```powershell
 .\run.ps1 live -UseCamera -Camera 0 -Calib runs/calib/calibration_results.json -Hz 6 -DetectEvery 3
@@ -101,3 +101,5 @@ yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=Fal
 浏览器仅请求当前标签页的数据。在 YOLO 测量页，主预览仅请求帧号和状态，单独接收带框的测量帧。实时点云与三角网格通过 Canvas 2D 绘制。通过左右目极线检查的候选还会比较框内纹理。遇到纹理明显不同的候选会暂缓给出尺寸，低纹理画面仍依据双目几何和追踪判断。界面显示纹理一致性分数，分数用于左右目配对。
 
 后台在相应画面被请求时才编码 JPEG，同一帧的并发请求复用已编码结果。点云、网格和帧状态无需编码双目预览。追踪还会与上一次确认的 YOLO 关键帧比较两目纹理。若新物体占据相近的框但两眼外观均改变，旧 ID 暂停测量；超时重新匹配会创建新 ID 和新的测量历史。
+
+如果只需回放此前的 YOLO 框与双目边缘测量，可显式选 Windows 的 `-Measurement yolo` 或 Linux 的 `--measurement yolo`。默认的 `neural` 模式在缺权重、目标深度覆盖不足或深度与边缘不一致时，暂停输出融合尺寸，并在面板显示原因。

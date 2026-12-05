@@ -131,7 +131,7 @@ def huber_loss(errors):
     return np.where(distance <= 1, .5 * distance ** 2, distance - .5).sum()
 
 
-def fit_rectangle(rig, left, right, *, sigma_px=None, edge_rays=None, initial_pose=None):
+def fit_rectangle(rig, left, right, *, sigma_px=None, edge_rays=None, initial_pose=None, plane=None):
     """Fit one rectangle to both distorted images using damped least squares."""
     xyz, angles = rig.triangulate(left, right)
     edge = (np.roll(xyz, -1, axis=0) - xyz)
@@ -149,19 +149,28 @@ def fit_rectangle(rig, left, right, *, sigma_px=None, edge_rays=None, initial_po
         pose = np.asarray(initial_pose, dtype=float)
     observed = np.stack((left, right))
     confidence = corner_confidence(sigma_px)
+    robust = edge_rays is not None or plane is not None
 
     def linearize(p):
         error, jac = rectangle_linearization(rig, p, observed)
         error, jac = error * confidence, jac * confidence[:, None]
-        if edge_rays is None:
-            return error, jac
-        edge_error, edge_jac = edge_linearization(rig, p, edge_rays)
-        return np.r_[.5 * error, edge_error], np.vstack((.5 * jac, edge_jac))
+        if edge_rays is not None:
+            edge_error, edge_jac = edge_linearization(rig, p, edge_rays)
+            error, jac = np.r_[.5 * error, edge_error], np.vstack((.5 * jac, edge_jac))
+        if plane is not None:
+            normal, offset, sigma_m = plane
+            points, points_jac = rectangle_xyz_jacobian(p)
+            # All corners share one estimated plane, so downweight its correlated residuals.
+            weight = .2 / sigma_m
+            plane_error = (points @ normal + offset) * weight
+            plane_jac = (normal @ points_jac) * weight
+            error, jac = np.r_[error, plane_error], np.vstack((jac, plane_jac))
+        return error, jac
 
     damping = 1e-3
     errors, jac = linearize(pose)
-    for _ in range(12 if edge_rays is not None else 35):
-        weights = np.sqrt(1. / np.maximum(1., np.abs(errors))) if edge_rays is not None else np.ones_like(errors)
+    for _ in range(12 if robust else 35):
+        weights = np.sqrt(1. / np.maximum(1., np.abs(errors))) if robust else np.ones_like(errors)
         weighted_jac = jac * weights[:, None]
         H = weighted_jac.T @ weighted_jac
         delta = np.linalg.solve(H + damping * np.diag(np.maximum(np.diag(H), 1)),
@@ -170,17 +179,17 @@ def fit_rectangle(rig, left, right, *, sigma_px=None, edge_rays=None, initial_po
         if min(trial[6:]) <= 0:
             damping *= 5
             continue
-        if edge_rays is None:
+        if not robust:
             trial_errors = (rig.projections(rectangle_points(trial)) - observed).ravel() * confidence
         else:
             trial_errors, trial_jac = linearize(trial)
-        loss = huber_loss if edge_rays is not None else np.linalg.norm
+        loss = huber_loss if robust else np.linalg.norm
         if loss(trial_errors) < loss(errors):
             pose = trial
             damping = max(damping / 3, 1e-9)
             if np.linalg.norm(delta) < 1e-8:
                 break
-            errors, jac = linearize(pose) if edge_rays is None else (trial_errors, trial_jac)
+            errors, jac = (trial_errors, trial_jac) if robust else linearize(pose)
         else:
             damping *= 5
             if damping > 1e9:

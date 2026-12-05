@@ -18,7 +18,7 @@ param(
     [ValidateRange(1, 10)] [int]$Hz = 3,
     [string]$Yolo,
     [ValidateRange(1, 6)] [int]$DetectEvery = 3,
-    [ValidateSet('yolo', 'board', 'manifest')] [string]$Measurement = 'yolo',
+    [ValidateSet('neural', 'yolo', 'board', 'manifest')] [string]$Measurement = 'neural',
     [string]$Target,
     [string]$SaveCalib,
     [ValidateRange(1, 65535)] [int]$Port = 8765,
