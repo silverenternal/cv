@@ -296,8 +296,8 @@ class StereoPipeline:
                      width=result["width_mm"] if accepted else None)
         self.frames.append(entry)
         overlay = measurement_overlay(views, (l, r), result, accepted) if result else np.hstack(eyes)
-        reference = None if self.yolo_path or frame else [7 * BoardConfig.SQUARE_LENGTH * 1000,
-                                                          4 * BoardConfig.SQUARE_LENGTH * 1000]
+        reference = None if self.yolo_path or frame else [round(cells * BoardConfig.SQUARE_LENGTH * 1000, 3)
+                                                          for cells in (7, 4)]
         return dict(**entry, frames=list(self.frames), overlay=jpeg(overlay), reference=reference,
                     method="YOLO 实时检测" if self.yolo_path else "输入标注" if frame else "标定板四角")
 

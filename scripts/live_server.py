@@ -107,7 +107,7 @@ class Workbench:
             try:
                 if name in ("pause", "resume"):
                     self.paused = name == "pause"
-                    msg = "已暂停" if self.paused else "继续处理"
+                    msg = ""
                 elif name == "capture":
                     sample = next((s for seq, *s in self.samples if seq == sequence), None)
                     if sample is None:

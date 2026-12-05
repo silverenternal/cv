@@ -320,7 +320,9 @@
   }
 
   function liveMeasurement(d) {
-    get('measure-overlay').src = d.overlay;
+    const overlay = get('measure-overlay');
+    overlay.loading = 'eager';
+    if (overlay.getAttribute('src') !== d.overlay) overlay.src = d.overlay;
     setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
     setText('measure-rms', number(d.rms));
     const series = get('measure-series');
@@ -335,8 +337,9 @@
         '填写参照尺寸以比较当前通过帧的长宽偏差。');
     }
     references.forEach((input, index) => {
-      input.placeholder = d.reference ? String(d.reference[index]) : '';
-      if (!input.dataset.edited) input.value = d.reference ? d.reference[index] : '';
+      const value = d.reference ? String(d.reference[index]) : '';
+      input.placeholder = value;
+      if (!input.dataset.edited && input.value !== value) input.value = value;
       listen(input, 'input', () => { input.dataset.edited = 'true'; drawError(); });
     });
     drawError();
