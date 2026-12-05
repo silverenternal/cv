@@ -311,7 +311,7 @@ class TrackedMeasurement:
         if self.neural:
             result["measurement"].update(length=None, width=None, sigma=None)
             if observation is not None and detection_source != "yolo_stereo":
-                observation = observation.capture_scene(eyes, timestamp)
+                observation = observation.capture_scene(eyes)
             result["_fusion"] = observation
         return result, None
 
@@ -329,6 +329,7 @@ class StereoPipeline:
         self.measurement_mode = measurement_mode
         self.las2_width, self.cpu_threads = las2_width, cpu_threads
         self.model_revision = None
+        self.on_las2_forward = None
         self.measurements, self.views = MeasurementSession(), []
         self.revision = 0
         if calibration:
@@ -419,6 +420,7 @@ class StereoPipeline:
             if min(round(width * scale), round(height * scale)) < 64:
                 raise ValueError("LAS2-S requires both input dimensions to be at least 64 pixels")
             self.las2 = StereoDepth(path, self.las2_path, scale, 192, device="cpu", warmup=False)
+            self.las2.before_forward = self.on_las2_forward
             self.model_revision = revision
         engine = self.las2
         p1, p2 = engine.P1.copy(), engine.P2.copy()

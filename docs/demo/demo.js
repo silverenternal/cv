@@ -401,7 +401,8 @@
       d.modelSequence < d.seq ? '最近通过复核' : '当前帧';
     source('measure-depth-check', d.neural && d.accepted ?
       `${depthFrame} · 模型帧 #${d.modelSequence} · ${depthInput} · ${d.modelTimeMs} ms · ${d.depthSamples} 点 · 最低分区覆盖 ${Math.round(100 * d.worstCoverage)}% · 平面离散 ${number(d.depthScatter)} mm` :
-      d.pendingFusion ? '正在等待同一目标的 LAS2-S 深度。' : '');
+      d.fullFramePending ? '下一次 LAS2-S 将用全幅画面复核。' :
+      d.pendingFusion ? '等待下一次 LAS2-S 深度复核。' : '');
     setText('measure-rms', number(d.rms));
     get('measure-uncertainty').hidden = !d.sigma;
     setText('measure-sigma', d.sigma ? d.sigma.map(value => number(value)).join(' / ') : '—');
@@ -596,7 +597,7 @@
           trackingEnabled = packet.trackingEnabled;
           neuralMeasurement = packet.neuralMeasurement;
           setText('measure-lead', neuralMeasurement ?
-            'YOLO 持续追踪目标，尺寸来自同一目标的 LAS2-S 深度与原图边缘。' : trackingEnabled ?
+            'YOLO 持续追踪目标，LAS2-S 每 5 秒最多复核一次尺寸。' : trackingEnabled ?
             '追踪左右目中的同一目标，并用原图边缘和双目重投影持续估计长宽。' :
             '逐帧拟合双目观测中的同一三维矩形，记录通过的尺寸和被拒绝的帧。');
           paused = packet.paused;

@@ -15,8 +15,8 @@ class StereoObservation:
     geometry: dict
     scene: "DepthScene | None" = None
 
-    def capture_scene(self, eyes, timestamp):
-        scene = DepthScene.capture(eyes, self, timestamp)
+    def capture_scene(self, eyes):
+        scene = DepthScene.capture(eyes, self)
         return StereoObservation(self.left, self.right, self.geometry, scene)
 
 
@@ -24,14 +24,13 @@ class StereoObservation:
 class DepthScene:
     """Small raw-image samples used to detect a stable measured target."""
 
-    timestamp: float
     corners: np.ndarray
     patches: tuple
     dimensions: np.ndarray
     sigma: np.ndarray | None
 
     @classmethod
-    def capture(cls, eyes, observation, timestamp):
+    def capture(cls, eyes, observation):
         corners = np.stack((observation.left, observation.right))
         patches = []
         grid = np.float32([[0, 0], [47, 0], [47, 31], [0, 31]])
@@ -45,7 +44,7 @@ class DepthScene:
         geometry = observation.geometry
         dimensions = np.array([geometry["length_mm"], geometry["width_mm"]])
         sigma = geometry.get("corner_sigma_px")
-        return cls(timestamp, corners, tuple(patches), dimensions, np.asarray(sigma) if sigma is not None else None)
+        return cls(corners, tuple(patches), dimensions, np.asarray(sigma) if sigma is not None else None)
 
     def matches(self, reference):
         if np.max(np.linalg.norm(self.corners - reference.corners, axis=-1)) > 1.25:

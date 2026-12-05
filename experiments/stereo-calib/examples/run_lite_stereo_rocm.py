@@ -112,6 +112,7 @@ class StereoDepth:
 
         self.scale = scale
         self.max_disp = max_disp
+        self.before_forward = None
         data = json.loads(calib_path.read_text())
         left, right = data["left_camera_calibration_data"], data["right_camera_calibration_data"]
         K1, D1 = np.asarray(left["camera_matrix"], np.float64), np.asarray(left["dist_coeffs"], np.float64)
@@ -247,8 +248,10 @@ class StereoDepth:
 
         update_input(left_rgb, hosts[0], inputs[0])
         update_input(right_rgb, hosts[1], inputs[1])
-        t0 = time.perf_counter()
         with torch.inference_mode(), self._precision_context():
+            if self.before_forward is not None:
+                self.before_forward()
+            t0 = time.perf_counter()
             disp = self.model(*inputs, max_disp=self.max_disp, test_mode=True, batch_features=True)
         if self.use_gpu:
             torch.cuda.synchronize()

@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Lock
 import time
 from types import SimpleNamespace
 import unittest
@@ -19,13 +19,44 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from live_pipeline import PreviewImage, Simulation, StereoPipeline, encode_preview, cv2
-from live_server import Workbench, parse_yolo_input
+from live_server import LAS2_INTERVAL_SECONDS, LatestTask, Workbench, parse_yolo_input
 from stereo_tracking import YoloDetector
 from examples.yolo_stereo_distance import detect_onnx
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 
 class LiveWorkbenchTests(unittest.TestCase):
+    def test_model_interval_survives_invalidation_and_is_measured_from_forward_start(self):
+        stopped, first_forward, second_forward = Event(), Event(), Event()
+        starts = []
+
+        def process(sequence):
+            if sequence == 1:
+                time.sleep(.06)  # Simulate loading the engine before its first forward.
+            task.mark_started()
+            starts.append((sequence, time.monotonic()))
+            (first_forward if sequence == 1 else second_forward).set()
+            return None, None
+
+        task = LatestTask(Lock(), stopped, process, minimum_interval=.16)
+        task.thread.start()
+        try:
+            with task.ready:
+                task.offer(1)
+            self.assertTrue(first_forward.wait(3))
+            with task.ready:
+                task.invalidate(clear=True)
+                task.offer(2)
+                task.offer(3)
+            self.assertTrue(second_forward.wait(3))
+            self.assertEqual([seq for seq, _ in starts], [1, 3])
+            self.assertGreaterEqual(starts[1][1] - starts[0][1], .15)
+        finally:
+            stopped.set()
+            with task.ready:
+                task.ready.notify_all()
+            task.thread.join(2)
+
     def test_preview_encodes_once_and_only_when_selected(self):
         image = np.zeros((160, 240, 3), dtype=np.uint8)
         preview = PreviewImage(image, max_width=120)
@@ -217,6 +248,7 @@ class LiveWorkbenchTests(unittest.TestCase):
             checkpoint.touch()
             pipeline = StereoPipeline(Path(temp), source.calibration, las2=checkpoint,
                                       las2_width=320, cpu_threads=4)
+            pipeline.on_las2_forward = Mock()
             _, eyes, _ = source.read(1)
             projection = pipeline.p1.copy()
             right_projection = pipeline.p2.copy()
@@ -232,6 +264,7 @@ class LiveWorkbenchTests(unittest.TestCase):
             factory.assert_called_once_with(Path(temp) / "active-calibration.json", checkpoint,
                                             .5, 192, device="cpu", warmup=False)
             torch.set_num_threads.assert_called_once_with(4)
+            self.assertIs(engine.before_forward, pipeline.on_las2_forward)
             self.assertEqual(depth["size"], [320, 200])
             np.testing.assert_allclose(depth["grid"]["depth"], 800, atol=.01)
             self.assertIn("120 ms", depth["source"])
@@ -280,11 +313,13 @@ class LiveWorkbenchTests(unittest.TestCase):
             pipeline.configure(source.calibration)
             original = pipeline.depth_and_cloud
             jobs = []
+            starts = []
 
             def depth(rectified, sequence, *, neural_input=None, include_depth_view=True):
                 if neural_input is None:
                     return original(rectified, sequence, include_depth_view=include_depth_view)
                 jobs.append(sequence)
+                starts.append(time.monotonic())
                 if len(jobs) == 1:
                     begin.set()
                     release.wait(10)
@@ -310,6 +345,7 @@ class LiveWorkbenchTests(unittest.TestCase):
                     release.set()
                     wait(lambda: len(jobs) > 1 and worker.model_snapshot(-1)["frame"] is not None)
                     self.assertGreaterEqual(jobs[1], jobs[0] + 3)
+                    self.assertGreaterEqual(starts[1] - starts[0], LAS2_INTERVAL_SECONDS - .02)
                     self.assertLessEqual(worker.model_snapshot(-1)["frame"]["sequence"], worker.frame["sequence"])
                 finally:
                     release.set()
