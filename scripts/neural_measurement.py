@@ -15,15 +15,42 @@ class StereoObservation:
     geometry: dict
 
 
+def rectify_outline(points, camera, rotation, projection):
+    return cv2.undistortPoints(points, camera.K, camera.D, R=rotation, P=projection).reshape(4, 2)
+
+
+def stereo_window(observation, rig, size, rotations, projections):
+    """Find a shared model window containing both rectified target outlines."""
+    outlines = [rectify_outline(points, camera, rotation, projection)
+                for points, camera, rotation, projection in zip(
+                    (observation.left, observation.right), (rig.left, rig.right), rotations, projections)]
+    points = np.vstack(outlines)
+    if not np.isfinite(points).all() or np.any(points < 0) or np.any(points >= np.asarray(size) - 1):
+        return None
+    low = np.floor(points.min(axis=0)).astype(int)
+    high = np.ceil(points.max(axis=0)).astype(int) + 1
+    # Leave texture around the target and include its right-eye match at the
+    # same crop origin. The minimum width also fits the model's disparity range.
+    margin = np.array([32, 24])
+    start = np.maximum(0, low - margin)
+    end = np.minimum(size, high + margin)
+    blocks = (np.maximum(end - start, [192, 128]) + 31) // 32
+    full_blocks = (np.asarray(size) + 31) // 32
+    if np.prod(np.minimum(blocks, full_blocks)) > .8 * np.prod(full_blocks):
+        return None
+    span = np.minimum(size, 32 * blocks)
+    origin = np.clip((start + end - span) // 2, 0, np.asarray(size) - span)
+    return (*map(int, origin), *map(int, span))
+
+
 def neural_plane(depth_mm, projection, rotation, rig, observation):
     # These are the model's rectified output pixels. The measured geometry is
     # still expressed in the original left-camera coordinates.
-    contour = cv2.undistortPoints(observation.left, rig.left.K, rig.left.D, R=rotation, P=projection)
-    contour = contour.reshape(4, 2)
+    contour = rectify_outline(observation.left, rig.left, rotation, projection)
     center = contour.mean(axis=0)
-    inner = np.rint(center + .68 * (contour - center)).astype(np.int32)
+    footprint = (center + .68 * (contour - center)).astype(np.float32)
     mask = np.zeros(depth_mm.shape, dtype=np.uint8)
-    cv2.fillConvexPoly(mask, inner, 1)
+    cv2.fillConvexPoly(mask, np.rint(footprint).astype(np.int32), 1)
     area = int(mask.sum())
     step = max(1, int(np.sqrt(area / 700)))
     v, u = np.nonzero(mask[::step, ::step])
@@ -32,6 +59,12 @@ def neural_plane(depth_mm, projection, rotation, rig, observation):
     valid = np.isfinite(z) & (z >= .12) & (z <= 6.)
     if valid.sum() < max(24, .6 * len(z)):
         raise InvalidFrame("LAS2-S 深度在目标内部的有效覆盖不足。")
+    square = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
+    transform = cv2.getPerspectiveTransform(footprint, square)
+    pixels = np.column_stack((u, v)).astype(np.float32)
+    target_uv = cv2.perspectiveTransform(pixels[None], transform)[0]
+    quadrant = (target_uv[:, 0] >= .5).astype(int) + 2 * (target_uv[:, 1] >= .5)
+    expected = np.bincount(quadrant, minlength=4)
     z, u, v = z[valid], u[valid], v[valid]
     xyz = np.column_stack(((u - projection[0, 2]) * z / projection[0, 0],
                            (v - projection[1, 2]) * z / projection[1, 1], z)) @ rotation
@@ -53,6 +86,9 @@ def neural_plane(depth_mm, projection, rotation, rig, observation):
         keep = keep & (np.abs(distance) <= max(.002, 3.0 * scatter))
     if scatter > max(.004, mid * .008):
         raise InvalidFrame("模型深度在目标面上的离散过大。")
+    support = np.bincount(quadrant[valid][keep], minlength=4)
+    if np.any(support < np.maximum(3, .4 * expected)):
+        raise InvalidFrame("LAS2-S 深度在目标部分区域缺少稳定支持，请移开遮挡物。")
     pose = np.asarray(observation.geometry["rectangle_pose_left_m"])
     stereo_normal = cv2.Rodrigues(pose[:3])[0][:, 2]
     if abs(float(normal @ stereo_normal)) < np.cos(np.deg2rad(15)):
@@ -62,7 +98,8 @@ def neural_plane(depth_mm, projection, rotation, rig, observation):
     if disagreement > max(.010, .02 * mid):
         raise InvalidFrame(f"模型深度与双目边缘相差 {disagreement * 1000:.1f} mm，暂不输出尺寸。")
     return (normal, offset, max(.006, .008 * mid, 2 * scatter)), dict(
-        samples=len(samples), scatterMm=1000 * scatter, agreementMm=1000 * disagreement)
+        samples=int(support.sum()), scatterMm=1000 * scatter, agreementMm=1000 * disagreement,
+        worstCoverage=float(np.min(support / expected)))
 
 
 class NeuralMeasurement:

@@ -67,6 +67,18 @@ class StereoTrackingTests(unittest.TestCase):
                          (None, "ambiguous"))
         self.assertIsNone(tracker.id)
 
+    def test_higher_confidence_partial_box_cannot_win_stereo_pairing(self):
+        left, right = (self.prediction(self.specs[0], side) for side in ("left", "right"))
+        x1, y1, x2, y2 = right.box
+        inset = (x2 - x1) // 3
+        partial = Detection((x1 + inset, y1, x2 - inset, y2), .99)
+        tracker = StereoTrack()
+        rig = self.pipeline.rig
+        self.assertEqual(tracker.update(([left], [partial, right]), rig, self.transforms, 0.),
+                         ((0, 1), "tracking"))
+        tracker.reset()
+        self.assertEqual(tracker.update(([left], [partial]), rig, self.transforms, 0.), (None, "unpaired"))
+
     def test_texture_resolves_same_row_distractor_and_rejects_wrong_pair(self):
         tracker = StereoTrack()
         left = Detection((400, 270, 528, 358), .87)

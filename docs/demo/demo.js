@@ -380,8 +380,10 @@
     }
     setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
     setText('measure-size-label', d.neural ? '深度融合长 × 宽' : '直接拟合的长 × 宽');
+    const depthInput = d.modelWindow ? `目标窗口 ${d.modelWindow.join(' × ')} px` :
+      d.fullFrameRetry ? '全幅复核' : '全幅输入';
     source('measure-depth-check', d.neural && d.accepted ?
-      `模型帧 #${d.modelSequence} · ${d.depthSamples} 个深度点 · 平面离散 ${number(d.depthScatter)} mm` :
+      `模型帧 #${d.modelSequence} · ${depthInput} · ${d.modelTimeMs} ms · ${d.depthSamples} 点 · 最低分区覆盖 ${Math.round(100 * d.worstCoverage)}% · 平面离散 ${number(d.depthScatter)} mm` :
       d.pendingFusion ? '正在等待同一目标的 LAS2-S 深度。' : '');
     setText('measure-rms', number(d.rms));
     get('measure-uncertainty').hidden = !d.sigma;
@@ -482,7 +484,8 @@
           accepted: Boolean(fused?.accepted), length: fused?.length, width: fused?.width,
           sigma: fused?.sigma, rms: fused?.rms, precise: fused?.precise, frames: fused?.frames ?? [],
           edgeSamples: fused?.edgeSamples, preciseCount: fused?.preciseCount ?? 0,
-          modelSequence: fused?.seq, depthSamples: fused?.samples, depthScatter: fused?.scatterMm,
+          modelSequence: fused?.seq, modelTimeMs: modelFrame?.timeMs,
+          depthSamples: fused?.samples, depthScatter: fused?.scatterMm,
           pendingFusion: validTrack && !fused && !modelError,
           reason: data.reason || modelError || fused?.reason};
       }

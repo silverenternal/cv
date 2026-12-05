@@ -184,8 +184,7 @@ class StereoTrack:
         boxes = np.array([d.box for d in detections], dtype=float)
         centers = (boxes[:, :2] + boxes[:, 2:]) / 2
         corrected = cv2.undistortPoints(centers, camera.K, camera.D, R=rotation, P=projection).reshape(-1, 2)
-        heights = boxes[:, 3] - boxes[:, 1]
-        return list(zip(corrected, heights))
+        return list(zip(corrected, boxes[:, 2:] - boxes[:, :2]))
 
     def candidates(self, observations, rig, rectification):
         left, right = observations
@@ -193,18 +192,23 @@ class StereoTrack:
         g1 = self.box_geometry(left, rig.left, r1, p1)
         g2 = self.box_geometry(right, rig.right, r2, p2)
         valid = []
-        for i, (center_l, height_l) in enumerate(g1):
-            for j, (center_r, height_r) in enumerate(g2):
+        for i, (center_l, size_l) in enumerate(g1):
+            for j, (center_r, size_r) in enumerate(g2):
                 disparity = center_l[0] - center_r[0] - (p1[0, 2] - p2[0, 2])
                 dy = abs(center_l[1] - center_r[1])
-                gate = max(4., .15 * min(height_l, height_r))
-                ratio = min(height_l, height_r) / max(height_l, height_r)
-                if disparity <= 0 or dy > gate or ratio < .6:
+                gate = max(4., .15 * min(size_l[1], size_r[1]))
+                width_ratio, height_ratio = np.minimum(size_l, size_r) / np.maximum(size_l, size_r)
+                if disparity <= 0 or dy > gate or height_ratio < .6:
                     continue
                 distance = -p2[0, 3] / disparity
                 if not .12 <= distance <= 6.:
                     continue
-                score = .5 * (left[i].confidence + right[j].confidence) - .45 * dy / gate - .25 * (1 - ratio)
+                # At working distance, reject a box that spans only a small
+                # part of the other eye's target, even on the same epipolar row.
+                if distance >= .35 and width_ratio < .55:
+                    continue
+                score = .5 * (left[i].confidence + right[j].confidence) - .45 * dy / gate
+                score -= .25 * (1 - height_ratio) + .15 * (1 - width_ratio)
                 valid.append((score, i, j))
         return valid
 

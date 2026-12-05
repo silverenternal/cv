@@ -157,14 +157,13 @@ class StereoDepth:
         self.peak_reserved = 0
 
         # Allocate one reusable GPU input size, padded to the model's 32px grid.
-        self.pad_h, self.pad_w = (32 - sh % 32) % 32, (32 - sw % 32) % 32
-        self.pad_h0, self.pad_w0 = self.pad_h // 2, self.pad_w // 2
-        padded_shape = (1, 3, sh + self.pad_h, sw + self.pad_w)
+        padded_shape = (1, 3, (sh + 31) // 32 * 32, (sw + 31) // 32 * 32)
         # The model normalizes uint8 RGB inputs internally. Keep camera frames
         # byte-sized until they reach the GPU to avoid CPU float conversion
         # and reduce pinned-host/PCIe input traffic by 4x.
         self.input_left = torch.zeros(padded_shape, device=backend, dtype=torch.uint8)
         self.input_right = torch.zeros_like(self.input_left)
+        self.region_inputs = None
         if self.use_gpu:
             self.host_left = torch.empty((1, 3, sh, sw), dtype=torch.uint8, pin_memory=True)
             self.host_right = torch.empty_like(self.host_left, pin_memory=True)
@@ -196,33 +195,8 @@ class StereoDepth:
 
         left = cv2.remap(left_bgr, *self.map1, cv2.INTER_LINEAR)
         right = cv2.remap(right_bgr, *self.map2, cv2.INTER_LINEAR)
-        left_rgb = cv2.cvtColor(left, cv2.COLOR_BGR2RGB)
-        right_rgb = cv2.cvtColor(right, cv2.COLOR_BGR2RGB)
-
-        def update_input(im, host, device):
-            dest = device[
-                :,
-                :,
-                self.pad_h0:self.pad_h0 + self.out_h,
-                self.pad_w0:self.pad_w0 + self.out_w,
-            ]
-            if host is None:
-                dest.copy_(torch.from_numpy(im).permute(2, 0, 1).unsqueeze(0))
-            else:
-                chw = np.ascontiguousarray(im.transpose(2, 0, 1))
-                host.copy_(torch.from_numpy(chw).unsqueeze(0))
-                dest.copy_(host, non_blocking=True)
-
-        update_input(left_rgb, self.host_left, self.input_left)
-        update_input(right_rgb, self.host_right, self.input_right)
-        t0 = time.perf_counter()
-        with torch.inference_mode(), self._precision_context():
-            disp = self.model(self.input_left, self.input_right, max_disp=self.max_disp, test_mode=True, batch_features=True)
-        if self.use_gpu:
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        disp = disp[..., self.pad_h0:self.pad_h0 + self.out_h, self.pad_w0:self.pad_w0 + self.out_w]
-        disp = disp.squeeze().float().cpu().numpy()
+        disp, elapsed = self._forward_rectified(left, right, (self.input_left, self.input_right),
+                                               (self.host_left, self.host_right))
         valid = np.isfinite(disp) & (disp > 0)
         depth_mm = np.full_like(disp, np.nan, dtype=np.float32)
         depth_mm[valid] = self.focal_px * self.baseline_mm / disp[valid]
@@ -230,6 +204,56 @@ class StereoDepth:
             self.peak_mem = max(self.peak_mem, torch.cuda.max_memory_allocated())
             self.peak_reserved = max(self.peak_reserved, torch.cuda.max_memory_reserved())
         return left, disp, depth_mm, elapsed
+
+    def infer_region(self, left_bgr: np.ndarray, right_bgr: np.ndarray, window):
+        """Rectify only the shared output window before running the CPU model."""
+        import torch
+
+        if self.use_gpu:
+            raise ValueError("LAS2-S region inference requires the CPU backend")
+        x, y, width, height = window
+        region = np.s_[y:y + height, x:x + width]
+        left, right = [cv2.remap(image, *(mapping[region] for mapping in maps), cv2.INTER_LINEAR)
+                       for image, maps in ((left_bgr, self.map1), (right_bgr, self.map2))]
+        shape = (1, 3, (height + 31) // 32 * 32, (width + 31) // 32 * 32)
+        if self.region_inputs is None or self.region_inputs[0].shape != shape:
+            self.region_inputs = tuple(torch.zeros(shape, device="cpu", dtype=torch.uint8) for _ in range(2))
+        # If a window near the image boundary reuses the same padded shape,
+        # clear the padding previously occupied by a differently sized image.
+        if height != shape[2] or width != shape[3]:
+            for buffer in self.region_inputs:
+                buffer.zero_()
+        disp, elapsed = self._forward_rectified(left, right, self.region_inputs, (None, None))
+        return left, disp, elapsed
+
+    def _forward_rectified(self, left, right, inputs, hosts):
+        import torch
+
+        height, width = left.shape[:2]
+        pad_h0 = (inputs[0].shape[2] - height) // 2
+        pad_w0 = (inputs[0].shape[3] - width) // 2
+        region = np.s_[..., pad_h0:pad_h0 + height, pad_w0:pad_w0 + width]
+        left_rgb = cv2.cvtColor(left, cv2.COLOR_BGR2RGB)
+        right_rgb = cv2.cvtColor(right, cv2.COLOR_BGR2RGB)
+
+        def update_input(im, host, device):
+            dest = device[region]
+            if host is None:
+                dest.copy_(torch.from_numpy(im).permute(2, 0, 1).unsqueeze(0))
+            else:
+                chw = np.ascontiguousarray(im.transpose(2, 0, 1))
+                host.copy_(torch.from_numpy(chw).unsqueeze(0))
+                dest.copy_(host, non_blocking=True)
+
+        update_input(left_rgb, hosts[0], inputs[0])
+        update_input(right_rgb, hosts[1], inputs[1])
+        t0 = time.perf_counter()
+        with torch.inference_mode(), self._precision_context():
+            disp = self.model(*inputs, max_disp=self.max_disp, test_mode=True, batch_features=True)
+        if self.use_gpu:
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        return disp[region].squeeze().float().cpu().numpy(), elapsed
 
 
 def save_result(out_dir: Path, left: np.ndarray, disparity: np.ndarray, depth_mm: np.ndarray):

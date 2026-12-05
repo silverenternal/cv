@@ -142,6 +142,10 @@ class Workbench:
         self.frame, self.message, self.paused = None, "", False
         self.neural_measurement = NeuralMeasurement() if pipeline.measurement_mode == "neural" else None
         self.model_preview_until = 0.
+        self.latest_tracked_depth = None
+        self.paused_preview_requested = False
+        self.full_depth_scope = None
+        self.full_depth_until = 0.
         self.model = LatestTask(self.lock, self.stop, self.predict_depth) if pipeline.las2_path else None
         self.tracker = LatestTask(self.lock, self.stop, tracker,
                                   self.offer_tracked_depth if self.neural_measurement else None) if tracker else None
@@ -189,7 +193,14 @@ class Workbench:
     def model_snapshot(self, since, view=None):
         if self.model and self.neural_measurement and view in (None, "cloud", "inference"):
             with self.lock:
-                self.model_preview_until = monotonic() + 2.
+                now = monotonic()
+                if self.paused and self.latest_tracked_depth and not self.paused_preview_requested:
+                    latest = self.model.frame
+                    if (latest is None or latest.get("inference") is None
+                            or latest["sequence"] < self.latest_tracked_depth[0]):
+                        self.model.offer(*self.latest_tracked_depth, True)
+                    self.paused_preview_requested = True
+                self.model_preview_until = now + 2.
         packet = self.model.snapshot(since) if self.model else None
         if packet is not None and packet["frame"] is not None and view is not None:
             frame = packet["frame"]
@@ -213,6 +224,7 @@ class Workbench:
 
     def use_calibration(self, data):
         with self.lock:
+            self.latest_tracked_depth = None
             self.frame = None
             self.meshes.clear()
             for task in self.tasks:
@@ -271,6 +283,7 @@ class Workbench:
                 if name in ("pause", "resume"):
                     with self.lock:
                         self.paused = name == "pause"
+                        self.paused_preview_requested = False
                         for task in self.tasks:
                             task.invalidate()
                     msg = ""
@@ -299,6 +312,7 @@ class Workbench:
                         if self.tracker:
                             self.tracker.invalidate(clear=True)
                         if self.model and self.neural_measurement:
+                            self.latest_tracked_depth = None
                             self.model.invalidate(clear=True)
                         if self.frame:
                             stages = dict(self.frame["stages"])
@@ -346,26 +360,42 @@ class Workbench:
         sequence, frame_id, revision, epoch, _, eyes, rig, _, calibration = args
         observation = frame.pop("_fusion", None)
         track = frame["measurement"]["tracking"]
-        if self.model is not None and rig is not None and (observation is not None or monotonic() < self.model_preview_until):
-            self.model.offer(sequence, frame_id, revision, calibration, eyes,
-                             (epoch, track["id"], rig, observation))
+        if self.model is None or rig is None:
+            return
+        job = (sequence, frame_id, revision, calibration, eyes, (epoch, track["id"], rig, observation))
+        self.latest_tracked_depth = job
+        preview = monotonic() < self.model_preview_until
+        if observation is not None or preview:
+            self.model.offer(*job, preview)
 
-    def predict_depth(self, sequence, frame_id, revision, calibration, eyes, fusion=None):
+    def predict_depth(self, sequence, frame_id, revision, calibration, eyes, fusion=None, preview=True):
         start = perf_counter()
         fused = None
-        on_depth = None
+        options = {}
+        cropped = False
         if fusion is not None:
             epoch, target_id, rig, observation = fusion
+            scope = (revision, epoch, target_id)
+            rotation = np.asarray(calibration["left_camera_rectification_transform"])
+            prefer_full = scope == self.full_depth_scope and monotonic() < self.full_depth_until
+            target = (rig, observation) if observation is not None and not preview and not prefer_full else None
 
-            def on_depth(depth, projection):
-                nonlocal fused
-                rotation = np.asarray(calibration["left_camera_rectification_transform"])
+            def on_depth(depth, projection, window):
+                nonlocal fused, cropped
+                cropped = window is not None
                 fused = self.neural_measurement.evaluate(
-                    sequence, frame_id, (revision, epoch, target_id), rig, observation, depth, projection, rotation)
+                    sequence, frame_id, scope, rig, observation, depth, projection, rotation)
+                fused["modelWindow"] = list(window[2:]) if cropped else None
 
-        options = {"on_depth": on_depth} if on_depth is not None else {}
+            options = dict(on_depth=on_depth, include_depth_view=preview, include_cloud=preview, target=target)
         depth, cloud, mesh = self.pipeline.depth_and_cloud(
             None, sequence, neural_input=(eyes, calibration, revision), **options)
+        if cropped and not fused["accepted"]:
+            options["target"] = None
+            depth, cloud, mesh = self.pipeline.depth_and_cloud(
+                None, sequence, neural_input=(eyes, calibration, revision), **options)
+            self.full_depth_scope, self.full_depth_until = scope, monotonic() + 3.
+            fused["fullFrameRetry"] = True
         return dict(sequence=sequence, id=frame_id, revision=revision, fused=fused,
                     timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud), mesh
 

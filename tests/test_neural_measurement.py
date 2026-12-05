@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from live_pipeline import StereoPipeline, Simulation, make_board, cv2
 from live_server import Workbench
 from measurement_geometry import fit_rectangle, rectangle_points
-from neural_measurement import NeuralMeasurement, StereoObservation
+from neural_measurement import NeuralMeasurement, StereoObservation, rectify_outline, stereo_window
 
 
 class NeuralMeasurementTests(unittest.TestCase):
@@ -70,6 +71,121 @@ class NeuralMeasurementTests(unittest.TestCase):
         self.assertEqual(result["preciseCount"], 1)
         self.assertIsNone(result["precise"])
 
+    def test_empty_target_quadrant_rejects_otherwise_dense_plane(self):
+        p1, rig = self.pipeline.p1, self.pipeline.rig
+        footprint = rectify_outline(self.observation.left, rig.left, self.rotation, p1).astype(np.float32)
+        transform = cv2.getPerspectiveTransform(footprint, np.float32([[0, 0], [1, 0], [1, 1], [0, 1]]))
+        depth = self.depth(p1)
+        v, u = np.indices(depth.shape, dtype=np.float32)
+        uv = cv2.perspectiveTransform(np.stack((u, v), axis=-1).reshape(1, -1, 2), transform)[0]
+        depth.ravel()[(uv[:, 0] < .5) & (uv[:, 1] < .5)] = np.nan
+        result = self.evaluate(NeuralMeasurement(), depth)
+        self.assertFalse(result["accepted"])
+        self.assertIn("部分区域", result["reason"])
+
+    def test_shared_window_preserves_millimetres_and_uses_fewer_padded_pixels(self):
+        rig = self.pipeline.rig
+        p1, p2 = self.pipeline.p1, self.pipeline.p2
+        p1_scaled, p2_scaled = p1.copy(), p2.copy()
+        for projection in (p1_scaled, p2_scaled):
+            projection[:2] *= .75
+        r2 = np.asarray(self.pipeline.data["right_camera_rectification_transform"])
+        eyes = [np.zeros((400, 640, 3), np.uint8) for _ in range(2)]
+        z = self.depth(p1_scaled)[:300, :480]
+        d = -1000 * p2_scaled[0, 3] / z
+
+        def mock_region(left, right, window):
+            x, y, w, h = window
+            for points, camera, rotation, projection in (
+                    (self.observation.left, rig.left, self.rotation, p1_scaled),
+                    (self.observation.right, rig.right, r2, p2_scaled)):
+                uv = rectify_outline(points, camera, rotation, projection)
+                self.assertTrue(np.all(uv >= [x, y]))
+                self.assertTrue(np.all(uv < [x + w, y + h]))
+            self.assertLess(w * h, .8 * 480 * 320)
+            self.assertGreater(x + y, 0)
+            return left[:h, :w], d[y:y + h, x:x + w], .01
+
+        self.pipeline.las2 = SimpleNamespace(P1=p1, P2=p2, R1=self.rotation, R2=r2, scale=.75,
+                                            out_w=480, out_h=300, infer_region=mock_region)
+        self.pipeline.model_revision = self.pipeline.revision
+        result = []
+
+        def check_depth(depth, projection, window):
+            x, y, _, _ = window
+            np.testing.assert_allclose(projection[:2, 2] + [x, y], p1_scaled[:2, 2])
+            result.append(NeuralMeasurement().evaluate(
+                1, "1", (self.pipeline.revision, 0, 4), rig, self.observation, depth, projection, self.rotation))
+
+        packet = self.pipeline.depth_and_cloud(None, 1, neural_input=(eyes, self.pipeline.data, self.pipeline.revision),
+                                               target=(rig, self.observation), include_depth_view=False,
+                                               include_cloud=False, on_depth=check_depth)
+        self.assertEqual(packet, (None, None, None))
+        self.assertTrue(result[0]["accepted"], result)
+        self.assertAlmostEqual(result[0]["length"], 280, places=4)
+        self.assertAlmostEqual(result[0]["width"], 115, places=4)
+        self.assertIsNone(stereo_window(self.observation, rig, (350, 300), (self.rotation, r2), (p1, p2)))
+
+    def test_region_runner_rectifies_only_the_shared_output_window(self):
+        from examples.run_lite_stereo_rocm import StereoDepth
+
+        engine = StereoDepth.__new__(StereoDepth)
+        engine.use_gpu = False
+        engine.region_inputs = None
+        v, u = np.indices((160, 320), dtype=np.float32)
+        inverse_maps = [(u + 7.25, v + .5), (u - 9, v + 1.)]
+        engine.map1, engine.map2 = [cv2.convertMaps(*maps, cv2.CV_16SC2) for maps in inverse_maps]
+        eyes = [np.stack((u % 251, v, np.full_like(u, value)), axis=-1).astype(np.uint8) for value in (10, 20)]
+        slices = np.s_[12:140, 64:256]
+        expected = [cv2.remap(eye, *maps, cv2.INTER_LINEAR)[slices]
+                    for eye, maps in zip(eyes, (engine.map1, engine.map2))]
+
+        def forward(left, right, inputs, hosts):
+            np.testing.assert_array_equal(left, expected[0])
+            np.testing.assert_array_equal(right, expected[1])
+            self.assertEqual(inputs[0].shape, (1, 3, 128, 192))
+            return np.ones(left.shape[:2], np.float32), .02
+
+        torch = SimpleNamespace(uint8=np.uint8, zeros=lambda shape, device, dtype: np.zeros(shape, dtype=dtype))
+        with patch.dict(sys.modules, {"torch": torch}), patch.object(engine, "_forward_rectified", side_effect=forward):
+            _, disparity, elapsed = engine.infer_region(*eyes, (64, 12, 192, 128))
+            first = engine.region_inputs
+            engine.infer_region(*eyes, (64, 12, 192, 128))
+        self.assertEqual(disparity.shape, (128, 192))
+        self.assertEqual(elapsed, .02)
+        self.assertIs(engine.region_inputs, first)
+
+    def test_bad_crop_retries_identical_frame_with_full_model_and_then_uses_full(self):
+        worker = Workbench(self.source, self.pipeline, None, 5)
+        args = (1, "frame", self.pipeline.revision, self.pipeline.data, [])
+        fusion = (0, 4, self.pipeline.rig, self.observation)
+        z = self.depth(self.pipeline.p1)
+        d = -1000 * self.pipeline.p2[0, 3] / z
+        image = np.zeros((*z.shape, 3), np.uint8)
+
+        def depth(*_, target):
+            disp = np.full_like(d, np.nan) if target else d
+            return image, disp, self.pipeline.p1, self.pipeline.p2, 5., (0, 0, 192, 128) if target else None
+
+        with patch.object(self.pipeline, "model_depth", side_effect=depth) as model:
+            frame, mesh = worker.predict_depth(*args, fusion, False)
+            self.assertTrue(frame["fused"]["accepted"])
+            self.assertTrue(frame["fused"]["fullFrameRetry"])
+            self.assertEqual(frame["fused"]["preciseCount"], 1)
+            self.assertIsNone(mesh)
+            self.assertIsNone(frame["inference"])
+            self.assertIsNotNone(model.call_args_list[0].kwargs["target"])
+            self.assertIsNone(model.call_args_list[1].kwargs["target"])
+            self.assertEqual(model.call_args_list[0].args, model.call_args_list[1].args)
+            frame, _ = worker.predict_depth(2, "next", *args[2:], fusion, False)
+            self.assertEqual(model.call_count, 3)
+            self.assertIsNone(model.call_args.kwargs["target"])
+            self.assertEqual(frame["fused"]["preciseCount"], 2)
+            frame, _ = worker.predict_depth(3, "preview", *args[2:], fusion, True)
+            self.assertIsNotNone(frame["inference"])
+            self.assertIsNotNone(frame["cloud"])
+            self.assertIsNone(model.call_args.kwargs["target"])
+
     def test_workbench_feeds_same_tracked_frame_to_cpu_fusion_and_model_view(self):
         tracked = []
 
@@ -82,11 +198,11 @@ class NeuralMeasurementTests(unittest.TestCase):
 
         calls = []
 
-        def fake_depth(eyes, calibration, revision):
+        def fake_depth(eyes, calibration, revision, *, target):
             calls.append(id(eyes))
             z = self.depth(self.pipeline.p1)
             d = -1000 * self.pipeline.p2[0, 3] / z
-            return eyes[0], d, self.pipeline.p1, self.pipeline.p2, 5.
+            return eyes[0], d, self.pipeline.p1, self.pipeline.p2, 5., None
 
         worker = Workbench(self.source, self.pipeline, None, 5, fake_tracker)
         with patch.object(self.pipeline, "model_depth", side_effect=fake_depth):

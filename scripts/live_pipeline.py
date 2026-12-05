@@ -16,7 +16,7 @@ import numpy as np
 from auto_calibration import make_board, solve_board
 from measurement import RejectedFit, fit_views, load_view, measurement_overlay, read_json
 from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
-from neural_measurement import StereoObservation
+from neural_measurement import StereoObservation, stereo_window
 from stereo_tracking import StereoFlow, StereoTrack, YoloDetector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -373,7 +373,7 @@ class StereoPipeline:
         p2[:2] *= resize
         return left, disp, p1, p2, None
 
-    def model_depth(self, eyes, calibration, revision):
+    def model_depth(self, eyes, calibration, revision, *, target=None):
         if self.las2 is None or self.model_revision != revision:
             if not self.las2_path.is_file():
                 raise ValueError("缺少 LAS2-S 权重。Windows 运行 setup.ps1 -Inference CPU，"
@@ -390,11 +390,22 @@ class StereoPipeline:
             self.las2 = StereoDepth(path, self.las2_path, scale, 192, device="cpu", warmup=False)
             self.model_revision = revision
         engine = self.las2
-        left, disp, _, forward_seconds = engine.infer(*eyes)
         p1, p2 = engine.P1.copy(), engine.P2.copy()
         p1[:2] *= engine.scale
         p2[:2] *= engine.scale
-        return left, disp, p1, p2, forward_seconds * 1000
+        window = None
+        if target is not None:
+            rig, observation = target
+            window = stereo_window(observation, rig, (engine.out_w, engine.out_h),
+                                   (engine.R1, engine.R2), (p1, p2))
+        if window is not None:
+            left, disp, forward_seconds = engine.infer_region(*eyes, window)
+            x, y, _, _ = window
+            for projection in (p1, p2):
+                projection[:2, 2] -= (x, y)
+        else:
+            left, disp, _, forward_seconds = engine.infer(*eyes)
+        return left, disp, p1, p2, forward_seconds * 1000, window
 
     def measure(self, seq, eyes, detected, frame, base, frame_id):
         reference, reason = None, None
@@ -441,19 +452,25 @@ class StereoPipeline:
                     rms=self.data.get("rms_stereo_reprojection_error") if calibrated else None,
                     source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified
 
-    def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True, on_depth=None):
+    def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True,
+                        include_cloud=True, on_depth=None, target=None):
         start = perf_counter()
-        values = self.model_depth(*neural_input) if neural_input else self.classical(rectified)
-        left, disp, p1, p2, forward_ms = values
+        if neural_input:
+            left, disp, p1, p2, forward_ms, window = self.model_depth(*neural_input, target=target)
+        else:
+            left, disp, p1, p2, forward_ms = self.classical(rectified)
+            window = None
         delta = disp - (p1[0, 2] - p2[0, 2])
         depth = np.full_like(disp, np.nan)
         np.divide(-1000 * p2[0, 3], delta, out=depth, where=np.isfinite(delta) & (disp > 0) & (delta > 0))
         if on_depth is not None:
-            on_depth(depth, p1)
+            on_depth(depth, p1, window)
         label = "LAS2-S · CPU 推理" if neural_input else "SGBM · CPU 几何匹配"
         inference = make_depth_view(left, disp, depth, label, (perf_counter() - start) * 1000) if include_depth_view else None
-        if forward_ms is not None:
+        if inference is not None and forward_ms is not None:
             inference["source"] += f" · 模型前向 {forward_ms:.0f} ms · PyTorch {self.cpu_threads} 线程"
+        if not include_cloud:
+            return inference, None, None
         step = max(3, math.ceil(left.shape[1] / 50))
         xyz, rgb, faces = depth_surface(depth / 1000, left, p1, step=step, max_depth_m=4, max_edge_m=.12)
         points = [[*pos, *col] for pos, col in zip(xyz.round(5).tolist(), rgb.tolist())]
