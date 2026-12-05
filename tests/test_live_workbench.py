@@ -29,11 +29,43 @@ class LiveWorkbenchTests(unittest.TestCase):
         preview = PreviewImage(image, max_width=120)
         with patch.object(cv2, "imencode", wraps=cv2.imencode) as encode:
             self.assertEqual(encode.call_count, 0)
+            data = preview.jpeg()
+            self.assertTrue(data.startswith(b"\xff\xd8"))
+            self.assertIsNone(preview.encoded)
             self.assertTrue(json.dumps({"image": preview}, default=encode_preview).startswith('{"image": "data:image/jpeg;'))
             self.assertEqual(encode.call_count, 1)
             json.dumps(preview, default=encode_preview)
             self.assertEqual(encode.call_count, 1)
             self.assertEqual(encode.call_args.args[1].shape[:2], (80, 120))
+
+    def test_tracking_preview_urls_are_lazy_versioned_and_bounded(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Simulation(StereoPipeline(Path(temp)).board)
+            pipeline = StereoPipeline(Path(temp), source.calibration, measurement_mode="yolo")
+            worker = Workbench(source, pipeline, None, 5, lambda *_: (None, None))
+            with worker.lock:
+                for seq in range(1, 6):
+                    eyes = [PreviewImage(np.full((24, 32, 3), 30 * seq + tone, np.uint8)) for tone in (0, 20)]
+                    frame = dict(sequence=seq, measurement={"tracking": {"images": eyes}})
+                    worker.publish_tracking(frame, ())
+                    worker.tracker.frame = frame
+                    worker.tracker.version = seq
+            with patch.object(cv2, "imencode", wraps=cv2.imencode) as encode:
+                packet = worker.tracking_snapshot(-1, "preview")
+                self.assertEqual(packet["frame"]["measurement"]["tracking"]["images"],
+                                 ["/api/tracking/5/left.jpg", "/api/tracking/5/right.jpg"])
+                json.dumps(packet)
+                self.assertEqual(encode.call_count, 0)
+                self.assertIsNone(worker.tracking_image(1, 0))
+                right = worker.tracking_image(5, 1)
+                decoded = cv2.imdecode(np.frombuffer(right, np.uint8), cv2.IMREAD_COLOR)
+                self.assertEqual(decoded[0, 0, 0], 170)
+                self.assertIsNone(eyes[1].encoded)
+                self.assertIs(worker.tracking_image(5, 1), right)
+                self.assertEqual(encode.call_count, 1)
+                self.assertIsNone(worker.tracking_snapshot(5, "preview"))
+            worker.use_calibration(pipeline.data)
+            self.assertIsNone(worker.tracking_image(5, 1))
 
     @contextmanager
     def launch(self, *options):

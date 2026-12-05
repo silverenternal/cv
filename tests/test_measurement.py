@@ -191,6 +191,25 @@ class StereoMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidFrame, "集中在局部"):
             roi_outline(image, box, camera, realtime=True)
 
+    def test_live_outline_rejects_separate_competing_rectangle_inside_one_detection(self):
+        camera = self.rig.left
+        image = np.full((*camera.size[::-1], 3), 35, np.uint8)
+        cv2.rectangle(image, (280, 200), (454, 360), (210, 210, 210), -1)
+        cv2.rectangle(image, (469, 206), (594, 353), (185, 185, 185), -1)
+        box = np.array([273., 194., 601., 366.])
+        with self.assertRaisesRegex(InvalidFrame, "多个矩形轮廓"):
+            roi_outline(image, box, camera, realtime=True)
+
+    def test_live_outline_keeps_exterior_of_a_larger_nested_rectangle(self):
+        camera = self.rig.left
+        image = np.full((*camera.size[::-1], 3), 35, np.uint8)
+        cv2.rectangle(image, (280, 200), (570, 380), (200, 200, 200), -1)
+        cv2.rectangle(image, (310, 225), (540, 355), (90, 90, 90), -1)
+        box = np.array([270., 191., 580., 390.])
+        outline = roi_outline(image, box, camera, realtime=True)
+        np.testing.assert_allclose(outline.min(axis=0), [280, 200], atol=.8)
+        np.testing.assert_allclose(outline.max(axis=0), [570, 380], atol=.8)
+
     def test_archived_raw_corner_rejection_preserves_diagnostics(self):
         archive = Path(__file__).resolve().parents[1] / "samples" / "keyboard"
         output = self.root / "archived"

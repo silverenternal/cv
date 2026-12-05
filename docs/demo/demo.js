@@ -340,7 +340,7 @@
     drawSeries();
   }
 
-  function liveMeasurement(d) {
+  function liveMeasurement(d, previews) {
     const overlay = get('measure-overlay');
     overlay.closest('figure').hidden = Boolean(d.tracking);
     get('tracker-view').hidden = !d.tracking;
@@ -362,20 +362,30 @@
       ['left', 'right'].forEach((side, index) => {
         const image = get(`track-${side}-image`);
         const svg = get(`track-${side}-boxes`);
-        if (svg.dataset.frame === String(d.seq) && image.getAttribute('src') === track.images[index]) return;
+        if (image === previews[index]) return;
+        previews[index].id = image.id;
+        previews[index].alt = image.alt;
+        previews[index].dataset.frame = String(d.seq);
+        image.replaceWith(previews[index]);
         svg.dataset.frame = String(d.seq);
-        image.src = track.images[index];
         svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
         const selectedBox = track.boxes[index].find(box => box.tracked);
         const previous = track.source === 'flow' ? ' · 上次检测' : '';
         setText(`track-${side}-conf`, selectedBox ? `#${track.id} · ${Math.round(100 * selectedBox.confidence)}%${previous}` :
           `${track.boxes[index].length} 个候选`);
-        svg.replaceChildren(...track.boxes[index].map(box => {
+        const marks = track.boxes[index].map(box => {
           const [x1, y1, x2, y2] = box.xyxy;
           const attrs = {x:x1, y:y1, width:x2-x1, height:y2-y1, fill:'none',
             class:box.tracked ? 'tracked-box' : 'candidate-box', 'vector-effect':'non-scaling-stroke'};
           return vector('rect', attrs);
-        }));
+        });
+        if (track.outline) {
+          const {projected, observed, accepted} = track.outline;
+          marks.push(vector('polygon', {points: projected[index].map(p => p.join(',')).join(' '),
+            class: accepted ? 'verified-outline' : 'rejected-outline', 'vector-effect': 'non-scaling-stroke'}));
+          marks.push(...observed[index].map(([cx, cy]) => vector('circle', {cx, cy, r: 3, class: 'tracked-corner'})));
+        }
+        svg.replaceChildren(...marks);
       });
     } else {
       overlay.loading = 'eager';
@@ -454,7 +464,40 @@
   const liveMode = location.protocol !== 'file:' && new URLSearchParams(location.search).get('live') === '1';
   let liveFrame, modelFrame, modelError, modelEnabled, trackFrame, trackError, trackingEnabled, neuralMeasurement,
     paused = false, currentStage;
+  let newestTrackFrame, attemptedPreview, decodingPreviews = false, trackingGeneration = 0;
   const tabs = [...document.querySelectorAll('[role=tab]')];
+
+  async function decodeTrackingPreview() {
+    const candidate = newestTrackFrame;
+    if (decodingPreviews || !candidate || candidate === attemptedPreview ||
+        currentStage !== 'measurement' || candidate.revision !== liveFrame?.revision) return;
+    attemptedPreview = candidate;
+    decodingPreviews = true;
+    const generation = trackingGeneration;
+    const previews = candidate.measurement.tracking.images.map(url => {
+      const img = new Image();
+      img.src = url;
+      return img;
+    });
+    const timer = setTimeout(() => previews.forEach(img => img.removeAttribute('src')), 2000);
+    try {
+      await Promise.all(previews.map(img => img.decode()));
+      if (generation !== trackingGeneration || candidate.revision !== liveFrame?.revision) return;
+      trackFrame = {...candidate, previews};
+      if (currentStage === 'measurement') drawLive();
+    } catch {
+      previews.forEach(img => img.removeAttribute('src'));
+      if (!trackFrame && generation === trackingGeneration) {
+        trackError = '预览图像暂未就绪，等待后续帧。';
+        if (currentStage === 'measurement') drawLive();
+      }
+    } finally {
+      clearTimeout(timer);
+      decodingPreviews = false;
+      if (newestTrackFrame !== candidate) decodeTrackingPreview();
+    }
+  }
+
   function neuralStage() {
     return modelEnabled && (currentStage === 'inference' ||
       (currentStage === 'cloud' && selected('cloud-source-mode') === 'neural'));
@@ -466,6 +509,7 @@
     const error = section.querySelector('.live-stage-message');
     const neural = neuralStage();
     const tracking = trackingEnabled && currentStage === 'measurement';
+    if (tracking) decodeTrackingPreview();
     const hasRectification = liveFrame?.calibrated;
     const matchingModel = hasRectification && modelFrame?.revision === liveFrame.revision;
     const data = tracking ? (liveFrame && trackFrame?.revision === liveFrame.revision ? trackFrame.measurement : null) :
@@ -480,8 +524,11 @@
     if (available) {
       let payload = neural && currentStage === 'inference' ?
         {...data, source: `模型帧 #${modelFrame.sequence} · ${modelFrame.id} · ${data.source}`} : data;
+      const fresh = tracking ? newestTrackFrame?.measurement : null;
+      const agrees = fresh?.accepted && fresh.tracking.id === data.tracking?.id &&
+        fresh.tracking.verifiedSince === data.tracking?.verifiedSince;
       if (tracking && neuralMeasurement) {
-        const validTrack = data.tracking.state === 'tracking' && data.accepted;
+        const validTrack = data.tracking.state === 'tracking' && data.accepted && agrees;
         const fused = validTrack && matchingModel && modelFrame.fused?.trackId === data.tracking.id &&
           modelFrame.fused.verifiedSince === data.tracking.verifiedSince &&
           modelFrame.sequence <= data.seq ? modelFrame.fused : null;
@@ -492,9 +539,13 @@
           modelSequence: fused?.seq, modelTimeMs: modelFrame?.timeMs,
           depthSamples: fused?.samples, depthScatter: fused?.scatterMm,
           pendingFusion: validTrack && !fused && !modelError,
-          reason: data.reason || modelError || fused?.reason};
+          reason: (!agrees && fresh?.reason) || data.reason || modelError || fused?.reason};
+      } else if (tracking && !agrees) {
+        payload = {...data, accepted: false, length: null, width: null, rms: null, sigma: null, precise: null,
+          reason: fresh?.reason || data.reason};
       }
-      (currentStage === 'measurement' ? liveMeasurement : stages[currentStage])(payload);
+      if (currentStage === 'measurement') liveMeasurement(payload, tracking ? trackFrame.previews : null);
+      else stages[currentStage](payload);
     }
   }
 
@@ -641,7 +692,14 @@
     pollBackground('/api/model', () => modelEnabled, () => Boolean(modelView()),
       (frame, error) => { modelFrame = frame; modelError = error; }, modelView);
     pollBackground('/api/tracking', () => trackingEnabled, () => currentStage === 'measurement',
-      (frame, error) => { trackFrame = frame; trackError = error; });
+      (frame, error) => {
+        if (!frame || (newestTrackFrame && frame.revision !== newestTrackFrame.revision)) {
+          trackingGeneration++;
+          trackFrame = null;
+        }
+        newestTrackFrame = frame;
+        trackError = error;
+      }, () => 'preview');
   }
 
   function requestedView() {

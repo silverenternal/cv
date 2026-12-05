@@ -402,13 +402,19 @@ def roi_outline(image, box, camera, *, include_sigma=False, realtime=False):
             raise InvalidFrame("目标外轮廓不完整，请调整目标或光照。")
         raise InvalidFrame("no complete quadrilateral boundary in ROI")
     candidates.sort(key=lambda item: item[0], reverse=True)
-    _, poly, contour = candidates[0]
+    largest, poly, contour = candidates[0]
     # Canny often returns both sides of the same one-pixel outline.
     for area, other, _ in candidates[1:]:
-        if area < .8 * candidates[0][0]:
+        if area < (.55 if realtime else .8) * largest:
             break
         nearest = np.linalg.norm(other[:, None] - poly[None, :], axis=-1).min(axis=1)
-        if nearest.max() > 5:
+        if nearest.max() <= 5:
+            continue
+        if realtime:
+            overlap, _ = cv2.intersectConvexConvex(poly.astype(np.float32), other.astype(np.float32))
+            if area >= .8 * largest or overlap < .8 * area:
+                raise InvalidFrame("同一检测框内有多个矩形轮廓，请分开待测物。")
+        else:
             raise InvalidFrame("multiple plausible object contours")
     if cv2.contourArea(poly.astype(np.float32), oriented=True) < 0:
         poly = poly[::-1]

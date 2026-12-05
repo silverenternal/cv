@@ -39,12 +39,12 @@ class PreviewImage:
 
     def __init__(self, image, max_width=None):
         self.image, self.max_width = image, max_width
-        self.encoded = None
+        self.encoded = self.data = None
         self.lock = Lock()
 
-    def encode(self):
+    def jpeg(self):
         with self.lock:
-            if self.encoded is None:
+            if self.data is None:
                 height, width = self.image.shape[:2]
                 image = self.image
                 if self.max_width is not None and width > self.max_width:
@@ -53,8 +53,15 @@ class PreviewImage:
                 ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 77])
                 if not ok:
                     raise ValueError("JPEG encoding failed")
-                self.encoded = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+                self.data = data.tobytes()
                 self.image = None
+            return self.data
+
+    def encode(self):
+        data = self.jpeg()
+        with self.lock:
+            if self.encoded is None:
+                self.encoded = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
         return self.encoded
 
 
@@ -167,7 +174,7 @@ class MeasurementSession:
         self.precise = None
 
     def measure(self, sequence, frame_id, eyes, rig, specs, target, base, missing_reason, *,
-                draw_roi=True, collect=True, min_confidence=.5):
+                draw_overlay=True, collect=True, min_confidence=.5):
         views, result, reason = None, None, None
         if specs is None or rig is None:
             reason = missing_reason
@@ -201,11 +208,15 @@ class MeasurementSession:
                 self.precise = refine_dimensions(rig, list(self.observations.values()))
             except np.linalg.LinAlgError:
                 self.precise = None
-        overlay = (measurement_overlay(views, (left, right), result, accepted, draw_roi=draw_roi)
-                   if result else np.hstack(eyes))
+        overlay = None
+        readout = dict(**entry, frames=list(self.frames), precise=self.precise, preciseCount=len(self.observations))
+        if draw_overlay:
+            overlay = (measurement_overlay(views, (left, right), result, accepted) if result else np.hstack(eyes))
+        else:
+            readout["outline"] = (dict(observed=[left.tolist(), right.tolist()],
+                                       projected=result["projected_corners_px"], accepted=accepted) if result else None)
         observation = StereoObservation(left, right, result) if accepted and not collect else None
-        return dict(**entry, frames=list(self.frames), precise=self.precise,
-                    preciseCount=len(self.observations)), overlay, observation
+        return readout, overlay, observation
 
 
 class TrackedMeasurement:
@@ -268,9 +279,9 @@ class TrackedMeasurement:
             specs = [self.target_roi(d, eye) for d, eye in zip(chosen, eyes)]
             if any(d.confidence < DETECTOR_CONFIDENCE for d in chosen):
                 detection_source = "yolo_stereo"
-        readout, overlay, observation = self.session.measure(
+        readout, _, observation = self.session.measure(
             sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state),
-            draw_roi=False, collect=not self.neural,
+            draw_overlay=False, collect=not self.neural,
             min_confidence=WEAK_CONFIDENCE if detection_source == "yolo_stereo" else DETECTOR_CONFIDENCE)
         if not readout["accepted"]:
             self.verified_since = None
@@ -288,9 +299,10 @@ class TrackedMeasurement:
                   for index, d in enumerate(eye) if d.confidence >= DETECTOR_CONFIDENCE
                   or (pair is not None and pair[side] == index)] for side, eye in enumerate(observations)]
         height, width = eyes[0].shape[:2]
-        tracking = dict(size=[width, height], images=[PreviewImage(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
+        tracking = dict(size=[width, height], images=[PreviewImage(eye, max_width=960) for eye in eyes],
                         boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source,
-                        appearance=self.track.appearance, verifiedSince=self.verified_since)
+                        appearance=self.track.appearance, verifiedSince=self.verified_since,
+                        outline=readout.pop("outline"))
         result = dict(sequence=sequence, id=frame_id, revision=revision,
                       measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
                                        timeMs=round((perf_counter() - start) * 1000)))

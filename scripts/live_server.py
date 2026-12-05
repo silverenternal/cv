@@ -139,6 +139,7 @@ class Workbench:
         self.interval = 1 / hz
         self.lock, self.stop = Lock(), Event()
         self.commands, self.samples, self.meshes = deque(), deque(maxlen=12), deque(maxlen=3)
+        self.tracking_previews = deque(maxlen=4)
         self.version, self.sequence = 0, 0
         self.frame, self.message, self.paused = None, "", False
         self.neural_measurement = NeuralMeasurement() if pipeline.measurement_mode == "neural" else None
@@ -150,8 +151,7 @@ class Workbench:
         self.full_depth_scope = None
         self.full_depth_until = 0.
         self.model = LatestTask(self.lock, self.stop, self.predict_depth) if pipeline.las2_path else None
-        self.tracker = LatestTask(self.lock, self.stop, tracker,
-                                  self.offer_tracked_depth if self.neural_measurement else None) if tracker else None
+        self.tracker = LatestTask(self.lock, self.stop, tracker, self.publish_tracking) if tracker else None
         self.tasks = [task for task in (self.model, self.tracker) if task is not None]
         quality = (pipeline.data or {}).get("live_quality")
         square_mm = quality["square_length_mm"] if quality else round(pipeline.board.getSquareLength() * 1000, 4)
@@ -213,8 +213,27 @@ class Workbench:
             packet["frame"] = {k: frame[k] for k in ("sequence", "id", "revision", "timeMs", view) if k in frame}
         return packet
 
-    def tracking_snapshot(self, since):
-        return self.tracker.snapshot(since) if self.tracker else None
+    def publish_tracking(self, frame, args):
+        # LatestTask calls this before publishing the frame under the same lock.
+        images = frame["measurement"]["tracking"].get("images")
+        if images:
+            self.tracking_previews.append((frame["sequence"], images))
+        if self.neural_measurement is not None:
+            self.offer_tracked_depth(frame, args)
+
+    def tracking_snapshot(self, since, view=None):
+        packet = self.tracker.snapshot(since) if self.tracker else None
+        if packet and packet["frame"] and view == "preview":
+            frame = packet["frame"]
+            measure = frame["measurement"]
+            images = [f"/api/tracking/{frame['sequence']}/{side}.jpg" for side in ("left", "right")]
+            packet["frame"] = dict(frame, measurement=dict(measure, tracking=dict(measure["tracking"], images=images)))
+        return packet
+
+    def tracking_image(self, sequence, side):
+        with self.lock:
+            images = next((pair for seq, pair in self.tracking_previews if seq == sequence), None)
+        return images[side].jpeg() if images is not None else None
 
     def enqueue(self, request):
         name = request.get("action")
@@ -234,6 +253,7 @@ class Workbench:
             self.latest_pair = None
             self.frame = None
             self.meshes.clear()
+            self.tracking_previews.clear()
             for task in self.tasks:
                 task.invalidate(clear=True)
         if self.output:
@@ -321,6 +341,7 @@ class Workbench:
                     with self.lock:
                         if self.tracker:
                             self.tracker.invalidate(clear=True)
+                            self.tracking_previews.clear()
                         if self.model and self.neural_measurement:
                             self.latest_tracked_depth = None
                             self.model.invalidate(clear=True)
@@ -597,11 +618,29 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 snapshot = worker.model_snapshot(since, view)
             else:
-                snapshot = worker.tracking_snapshot(since)
+                view = parse_qs(url.query).get("view", [None])[0]
+                if view not in (None, "preview"):
+                    self.send_error(400, "Unknown tracking view")
+                    return
+                snapshot = worker.tracking_snapshot(since, view)
             if snapshot is None:
                 self.send(b"", "application/json", 204)
             else:
                 self.json(snapshot)
+        elif path.startswith("/api/tracking/"):
+            sequence, _, side = path.removeprefix("/api/tracking/").partition("/")
+            sides = {"left.jpg": 0, "right.jpg": 1}
+            data = None
+            if sequence.isascii() and sequence.isdecimal() and len(sequence) <= 18 and side in sides:
+                try:
+                    data = self.server.workbench.tracking_image(int(sequence), sides[side])
+                except API_ERRORS:
+                    self.send_error(500, "Unable to encode preview")
+                    return
+            if data is None:
+                self.send_error(404, "This preview expired")
+            else:
+                self.send(data, "image/jpeg")
         elif path.startswith("/api/mesh/") and path.endswith(".ply"):
             stem = Path(path).stem
             seq = stem.removeprefix("las2-")
