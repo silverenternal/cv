@@ -112,7 +112,14 @@
     <p class="lead" id="measure-lead">沿外壳的直边拟合矩形，观察同组采集的逐帧变化，以及采用参照长边后发生的尺度变化。</p>
     <div class="layout">
       <div class="panel">
-        <div class="toolbar"><h3>双目边缘拟合</h3><a href="../双目相机测量苹果键盘长宽-实验报告.docx">实验报告 ↗</a></div>
+        <div class="toolbar"><h3 id="measure-visual-title">双目边缘拟合</h3><a href="../双目相机测量苹果键盘长宽-实验报告.docx">实验报告 ↗</a></div>
+        <div class="pair dark" id="tracker-view" hidden>
+          <figure><div class="image-plane"><img id="track-left-image" alt="左目目标画面"><svg id="track-left-boxes" class="overlay" aria-hidden="true"></svg></div><figcaption>左目 <small id="track-left-conf"></small></figcaption></figure>
+          <figure><div class="image-plane"><img id="track-right-image" alt="右目目标画面"><svg id="track-right-boxes" class="overlay" aria-hidden="true"></svg></div><figcaption>右目 <small id="track-right-conf"></small></figcaption></figure>
+        </div>
+        <div class="tracker-status controls" id="tracker-status" hidden>
+          <strong id="track-id"></strong><span id="track-state"></span><span id="track-frame" class="mono"></span>
+        </div>
         <figure class="measure-plane dark"><img id="measure-overlay" alt="历史报告中的左右目键盘外壳边界与拟合轮廓" loading="lazy"></figure>
         <div class="toolbar chart-tools"><h3>逐帧尺寸</h3><label class="sr" for="measure-series">统计量</label><select id="measure-series"><option value="scaled">参照长边换算的宽度</option><option value="length">直接测得的长边</option><option value="width">直接测得的短边</option></select></div>
         <div class="chart"><svg id="frame-chart" viewBox="0 0 620 154" role="img" aria-label="各帧尺寸折线，数值单位为毫米"></svg></div>

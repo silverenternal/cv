@@ -6,13 +6,15 @@ import os
 import sys
 from collections import deque
 from pathlib import Path
+from time import perf_counter
 
 os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
 import cv2
 import numpy as np
 
 from measurement import RejectedFit, choose_fit, load_view, measurement_overlay, read_json
-from measurement_geometry import InvalidFrame, StereoRig, dimension_observation, refine_dimensions
+from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
+from stereo_tracking import StereoTrack, YoloDetector
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "stereo-calib"))
@@ -161,19 +163,118 @@ def make_depth_view(left, disp, depth, model, latency_ms):
                 source=f"当前帧 · {latency_ms:.0f} ms · 色阶按当前帧第 2–98 百分位", **ranges)
 
 
+class MeasurementSession:
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.frames = deque(maxlen=20)
+        self.observations = {}
+        self.precise = None
+
+    def measure(self, sequence, frame_id, eyes, rig, specs, target, base, missing_reason, *, draw_roi=True):
+        views, result, reason = None, None, None
+        if specs is None or rig is None:
+            reason = missing_reason
+        else:
+            try:
+                views = [load_view(spec, cam, base, target, .5, image=eye)
+                         for spec, cam, eye in zip(specs, (rig.left, rig.right), eyes)]
+                left, right = [v[0] for v in views]
+                result, right = choose_fit(rig, left, right, all(v[3] for v in views), 2.)
+            except RejectedFit as exc:
+                result, right, reason = exc.result, exc.right, str(exc)
+            except (ValueError, OSError, KeyError, TypeError, cv2.error) as exc:
+                reason = str(exc)
+        accepted = result is not None and reason is None
+        entry = dict(seq=sequence, accepted=accepted, reason=reason,
+                     rms=result["joint_reprojection_rms_px"] if result else None,
+                     length=result["length_mm"] if accepted else None,
+                     width=result["width_mm"] if accepted else None)
+        self.frames.append(entry)
+        if accepted and frame_id not in self.observations:
+            self.observations[frame_id] = dimension_observation(result, left, right)
+            if len(self.observations) > 8:
+                self.observations.pop(next(iter(self.observations)))
+            try:
+                self.precise = refine_dimensions(rig, list(self.observations.values()))
+            except np.linalg.LinAlgError:
+                self.precise = None
+        overlay = (measurement_overlay(views, (left, right), result, accepted, draw_roi=draw_roi)
+                   if result else np.hstack(eyes))
+        return dict(**entry, frames=list(self.frames), precise=self.precise,
+                    preciseCount=len(self.observations)), overlay
+
+
+class TrackedMeasurement:
+    STATES = {
+        "waiting_calibration": "已检测目标，等待与当前分辨率匹配的双目标定。",
+        "waiting_target": "等待左右目同时检测到待测目标。",
+        "unpaired": "左右目检测框未通过极线或深度范围检查。",
+        "ambiguous": "存在多个相近候选，移动或隔离待测物后继续。",
+        "lost": "当前目标暂时丢失，等待重新匹配。",
+    }
+
+    def __init__(self, weights, target):
+        self.weights, self.target = weights, target
+        self.detector = self.scope = None
+        self.track = StereoTrack()
+        self.session = MeasurementSession()
+
+    def target_roi(self, detection, image):
+        x1, y1, x2, y2 = detection.box
+        height, width = image.shape[:2]
+        margin = round(np.clip(.04 * min(x2 - x1, y2 - y1), 4, 18))
+        return dict(detections=[dict(name=self.target, confidence=detection.confidence,
+                                     xyxy=[max(0, x1 - margin), max(0, y1 - margin),
+                                           min(width, x2 + margin), min(height, y2 + margin)])])
+
+    def __call__(self, sequence, frame_id, revision, epoch, timestamp, eyes, rig, rectification):
+        start = perf_counter()
+        scope = (revision, epoch)
+        if scope != self.scope:
+            self.track.reset()
+            self.session.clear()
+            self.scope = scope
+        if self.detector is None:
+            self.detector = YoloDetector(self.weights, ROOT / "stereo-calib/models/coco.names", self.target)
+        observations = [self.detector.detect(eye) for eye in eyes]
+        previous_id = self.track.id
+        pair, state = self.track.update(observations, rig, rectification, timestamp)
+        if previous_id != self.track.id:
+            self.session.clear()
+        specs = None
+        if pair is not None:
+            chosen = [eye[index] for eye, index in zip(observations, pair)]
+            specs = [self.target_roi(d, eye) for d, eye in zip(chosen, eyes)]
+        readout, overlay = self.session.measure(
+            sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state), draw_roi=False)
+        if pair is None:
+            # Previous dimensions remain in the chart while the live result goes blank.
+            readout["precise"] = None
+        boxes = [[dict(xyxy=d.box, confidence=d.confidence, tracked=pair is not None and pair[side] == index)
+                  for index, d in enumerate(eye)] for side, eye in enumerate(observations)]
+        height, width = eyes[0].shape[:2]
+        tracking = dict(size=[width, height], images=[jpeg(eye) for eye in np.hsplit(overlay, 2)],
+                        boxes=boxes, id=self.track.id, label=self.target, state=state)
+        result = dict(sequence=sequence, id=frame_id, revision=revision,
+                      measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
+                                       timeMs=round((perf_counter() - start) * 1000)))
+        return result, None
+
+
 class StereoPipeline:
-    def __init__(self, temp, calibration=None, las2=None, yolo=None, target="keyboard",
-                 *, las2_width=480, cpu_threads=2):
+    def __init__(self, temp, calibration=None, las2=None, target="keyboard",
+                 *, las2_width=480, cpu_threads=2, measurement_mode="board"):
         self.temp = temp
         self.board = make_board()
         self.detector = cv2.aruco.CharucoDetector(self.board)
-        self.data = self.rig = self.maps = self.matcher = self.las2 = self.yolo = None
-        self.las2_path, self.yolo_path, self.target = las2, yolo, target
+        self.data = self.rig = self.maps = self.matcher = self.las2 = None
+        self.las2_path, self.target = las2, target
+        self.measurement_mode = measurement_mode
         self.las2_width, self.cpu_threads = las2_width, cpu_threads
         self.model_revision = None
-        self.frames, self.views = deque(maxlen=20), []
-        self.observations = {}
-        self.precise = None
+        self.measurements, self.views = MeasurementSession(), []
         self.revision = 0
         if calibration:
             self.configure(calibration)
@@ -197,9 +298,7 @@ class StereoPipeline:
         self.revision += 1
 
     def reset_measurement(self):
-        self.frames.clear()
-        self.observations.clear()
-        self.precise = None
+        self.measurements.clear()
 
     def corners(self, eyes):
         result = []
@@ -271,57 +370,21 @@ class StereoPipeline:
         return left, disp, p1, p2, forward_seconds * 1000
 
     def measure(self, seq, eyes, detected, frame, base, frame_id):
-        views, result, reason = None, None, None
-        try:
-            if self.yolo_path:
-                from examples.yolo_stereo_distance import detect_onnx, load_coco_names
-
-                if self.yolo is None:
-                    net = cv2.dnn.readNetFromONNX(np.fromfile(self.yolo_path, dtype=np.uint8))
-                    net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-                    net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
-                    self.yolo = net
-                    self.names = load_coco_names(ROOT / "stereo-calib/models/coco.names")
-                specs = [
-                    {"detections": [
-                        {"class": self.names[category], "confidence": score, "xyxy": [x1, y1, x2, y2]}
-                        for x1, y1, x2, y2, category, score in detect_onnx(self.yolo, eye, conf=.5)
-                    ]} for eye in eyes
-                ]
-            elif frame:
-                specs = [frame[key] for key in ("left", "right")]
-            else:
-                if not all(all(k in eye for k in BOARD_IDS) for eye in detected):
-                    raise InvalidFrame("两目均需看见板面角点 11、18、58、51，或提供目标检测框。")
+        reference, reason = None, None
+        if self.measurement_mode == "manifest":
+            specs = [frame[key] for key in ("left", "right")] if frame else None
+            method = "清单标注"
+            reason = "当前帧的清单没有提供两目角点或检测框。"
+        else:
+            method = "标定板四角"
+            reference = [round(cells * BoardConfig.SQUARE_LENGTH * 1000, 3) for cells in (7, 4)]
+            specs = None
+            if all(all(k in eye for k in BOARD_IDS) for eye in detected):
                 specs = [{"corners_px": [eye[k] for k in BOARD_IDS]} for eye in detected]
-            views = [load_view(s, cam, base, self.target, .5, image=eye)
-                     for s, cam, eye in zip(specs, (self.rig.left, self.rig.right), eyes)]
-            l, r = [v[0] for v in views]
-            result, r = choose_fit(self.rig, l, r, all(v[3] for v in views), 2.)
-        except RejectedFit as exc:
-            result, r, reason = exc.result, exc.right, str(exc)
-        except (ValueError, OSError, KeyError, TypeError, cv2.error) as exc:
-            reason = str(exc)
-        accepted = result is not None and reason is None
-        entry = dict(seq=seq, accepted=accepted, reason=reason,
-                     rms=result["joint_reprojection_rms_px"] if result else None,
-                     length=result["length_mm"] if accepted else None,
-                     width=result["width_mm"] if accepted else None)
-        self.frames.append(entry)
-        if accepted and frame_id not in self.observations:
-            self.observations[frame_id] = dimension_observation(result, l, r)
-            if len(self.observations) > 8:
-                self.observations.pop(next(iter(self.observations)))
-            try:
-                self.precise = refine_dimensions(self.rig, list(self.observations.values()))
-            except np.linalg.LinAlgError:
-                self.precise = None
-        overlay = measurement_overlay(views, (l, r), result, accepted) if result else np.hstack(eyes)
-        reference = None if self.yolo_path or frame else [round(cells * BoardConfig.SQUARE_LENGTH * 1000, 3)
-                                                          for cells in (7, 4)]
-        return dict(**entry, frames=list(self.frames), overlay=jpeg(overlay), reference=reference,
-                    precise=self.precise, preciseCount=len(self.observations),
-                    method="YOLO 实时检测" if self.yolo_path else "输入标注" if frame else "标定板四角")
+            reason = "两目均需看见板面角点 11、18、58、51。"
+        readout, overlay = self.measurements.measure(
+            seq, frame_id, eyes, self.rig, specs, self.target, base, reason)
+        return dict(**readout, overlay=jpeg(overlay), reference=reference, method=method)
 
     def calibration_view(self, eyes, detected):
         height, width = eyes[0].shape[:2]
@@ -351,8 +414,6 @@ class StereoPipeline:
                     source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified
 
     def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True):
-        from time import perf_counter
-
         start = perf_counter()
         values = self.model_depth(*neural_input) if neural_input else self.classical(rectified)
         left, disp, p1, p2, forward_ms = values

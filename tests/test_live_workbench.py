@@ -28,7 +28,8 @@ class LiveWorkbenchTests(unittest.TestCase):
     def launch(self):
         env = dict(os.environ, OPENCV_OPENCL_RUNTIME="disabled", PYTHONUTF8="1")
         child = subprocess.Popen(
-            [sys.executable, str(ROOT / "scripts/live_server.py"), "--port", "0", "--hz", "4"],
+            [sys.executable, str(ROOT / "scripts/live_server.py"), "--port", "0", "--hz", "4",
+             "--measurement", "board"],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         try:

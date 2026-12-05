@@ -143,3 +143,9 @@ input[type=range] { width: clamp(72px,8vw,132px); accent-color: var(--teal); min
 #reference-error { grid-column: 1 / -1; margin: 0; }
 #live-cloud-source { display: inline-flex; margin-bottom: 14px; }
 #live-precise button { margin-top: 6px; padding: 5px 9px; }
+.tracked-box { stroke: #66e4b6; stroke-width: 2.5; }
+.candidate-box { stroke: #ffd084; stroke-width: 1.5; stroke-dasharray: 5 4; }
+.tracker-status { background: #f0f4ec; }
+.tracker-status strong { color: var(--ink); }
+.tracker-status[data-state="accepted"] #track-state { color: #176257; }
+#track-frame { margin-left: auto; }

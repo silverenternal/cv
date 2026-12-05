@@ -321,8 +321,38 @@
 
   function liveMeasurement(d) {
     const overlay = get('measure-overlay');
-    overlay.loading = 'eager';
-    if (overlay.getAttribute('src') !== d.overlay) overlay.src = d.overlay;
+    overlay.closest('figure').hidden = Boolean(d.tracking);
+    get('tracker-view').hidden = !d.tracking;
+    get('tracker-status').hidden = !d.tracking;
+    setText('measure-visual-title', d.tracking ? 'YOLO 双目目标追踪' : '双目边缘拟合');
+    if (d.tracking) {
+      const track = d.tracking;
+      const [width, height] = track.size;
+      setText('track-id', track.id ? `${track.label} · #${track.id}` : track.label);
+      setText('track-frame', `测量帧 #${d.seq} · ${d.timeMs} ms`);
+      const states = {tracking: d.accepted ? '测量通过' : '已追踪 · 尺寸未通过',
+        waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',
+        ambiguous: '候选有歧义', lost: '目标暂时丢失'};
+      setText('track-state', states[track.state]);
+      get('tracker-status').dataset.state = d.accepted ? 'accepted' : track.state;
+      ['left', 'right'].forEach((side, index) => {
+        get(`track-${side}-image`).src = track.images[index];
+        const svg = get(`track-${side}-boxes`);
+        svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+        const selectedBox = track.boxes[index].find(box => box.tracked);
+        setText(`track-${side}-conf`, selectedBox ? `#${track.id} · ${Math.round(100 * selectedBox.confidence)}%` :
+          `${track.boxes[index].length} 个候选`);
+        svg.replaceChildren(...track.boxes[index].map(box => {
+          const [x1, y1, x2, y2] = box.xyxy;
+          const attrs = {x:x1, y:y1, width:x2-x1, height:y2-y1, fill:'none',
+            class:box.tracked ? 'tracked-box' : 'candidate-box', 'vector-effect':'non-scaling-stroke'};
+          return vector('rect', attrs);
+        }));
+      });
+    } else {
+      overlay.loading = 'eager';
+      if (overlay.getAttribute('src') !== d.overlay) overlay.src = d.overlay;
+    }
     setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
     setText('measure-rms', number(d.rms));
     const precise = d.precise;
@@ -384,7 +414,7 @@
   }
 
   const liveMode = location.protocol !== 'file:' && new URLSearchParams(location.search).get('live') === '1';
-  let liveFrame, modelFrame, modelError, modelEnabled, paused = false, currentStage;
+  let liveFrame, modelFrame, modelError, modelEnabled, trackFrame, trackError, trackingEnabled, paused = false, currentStage;
   const tabs = [...document.querySelectorAll('[role=tab]')];
   function neuralStage() {
     return modelEnabled && (currentStage === 'inference' ||
@@ -396,13 +426,16 @@
     const section = get(currentStage);
     const error = section.querySelector('.live-stage-message');
     const neural = neuralStage();
+    const tracking = trackingEnabled && currentStage === 'measurement';
     const hasRectification = liveFrame?.stages.calibration?.rectified;
     const matchingModel = hasRectification && modelFrame?.revision === liveFrame.revision;
-    const data = neural ? (matchingModel ? modelFrame[currentStage] : null) : liveFrame?.stages[currentStage];
+    const data = tracking ? (liveFrame && trackFrame?.revision === liveFrame.revision ? trackFrame.measurement : null) :
+      neural ? (matchingModel ? modelFrame[currentStage] : null) : liveFrame?.stages[currentStage];
     const available = data && (currentStage !== 'cloud' || data.points.length);
     section.classList.toggle('stage-unavailable', !available);
     error.hidden = Boolean(available);
-    error.textContent = (neural ? (!hasRectification ? liveFrame?.errors[currentStage] : modelError) ??
+    error.textContent = (tracking ? trackError ?? '等待 YOLO 检测与追踪结果…' :
+      neural ? (!hasRectification ? liveFrame?.errors[currentStage] : modelError) ??
       '等待当前标定下的 LAS2-S 输出…' : liveFrame?.errors[currentStage]) ??
       (data ? '当前帧没有有效的米制三维点。' : '等待后台处理下一对图像…');
     if (available) {
@@ -429,7 +462,7 @@
       p.className = 'notice live-stage-message';
       section.insertBefore(p, section.querySelector('.layout'));
     });
-    let version = -1, modelVersion = -1, packet;
+    let version = -1, packet;
     radios('cloud-source-mode').forEach(input => input.addEventListener('change', drawLive));
     async function poll() {
       try {
@@ -440,9 +473,14 @@
           version = packet.version;
           const changed = liveFrame?.sequence !== packet.frame?.sequence;
           const revised = liveFrame?.revision !== packet.frame?.revision || modelEnabled !== packet.modelEnabled ||
+            trackingEnabled !== packet.trackingEnabled ||
             !!liveFrame?.stages.calibration?.rectified !== !!packet.frame?.stages.calibration?.rectified;
           liveFrame = packet.frame;
           modelEnabled = packet.modelEnabled;
+          trackingEnabled = packet.trackingEnabled;
+          setText('measure-lead', trackingEnabled ?
+            '追踪左右目中的同一目标，并用原图边缘和双目重投影持续估计长宽。' :
+            '逐帧拟合双目观测中的同一三维矩形，记录通过的尺寸和被拒绝的帧。');
           paused = packet.paused;
           setText('live-source', packet.source);
           setText('live-pause', paused ? '继续' : '暂停');
@@ -450,8 +488,9 @@
           get('live-cloud-source').hidden = !modelEnabled;
           document.querySelector('[data-live-action="capture"]').disabled = !liveFrame;
           document.querySelector('[data-live-action="solve"]').disabled = packet.sampleCount < 8;
-          if (revised || (changed && !neuralStage()) ||
-              (currentStage === 'measurement' && !liveFrame?.stages.measurement)) drawLive();
+          const trackingTab = trackingEnabled && currentStage === 'measurement';
+          if (revised || (changed && !neuralStage() && !trackingTab) ||
+              (currentStage === 'measurement' && !trackingTab && !liveFrame?.stages.measurement)) drawLive();
           source('live-message', packet.message);
         }
         setText('live-frame', liveFrame ?
@@ -464,25 +503,28 @@
       }
       setTimeout(poll, 90);
     }
-    async function pollModel() {
-      if (modelEnabled) {
-        try {
-          const response = await fetch('/api/model?since=' + modelVersion, {signal: AbortSignal.timeout(2500)});
-          if (!response.ok) throw new Error(response.statusText);
-          if (response.status !== 204) {
-            const packet = await response.json();
-            modelVersion = packet.version;
-            modelFrame = packet.frame;
-            modelError = packet.error;
-            if (neuralStage()) drawLive();
+    function pollBackground(path, enabled, visible, apply) {
+      let latestVersion = -1;
+      async function pollOutput() {
+        if (enabled() && visible()) {
+          try {
+            const response = await fetch(`${path}?since=${latestVersion}`, {signal: AbortSignal.timeout(2500)});
+            if (!response.ok) throw new Error(response.statusText);
+            if (response.status !== 204) {
+              const packet = await response.json();
+              latestVersion = packet.version;
+              apply(packet.frame, packet.error);
+              if (visible()) drawLive();
+            }
+          } catch {
+            latestVersion = -1;
+            apply(null, '模型后台连接中断');
+            if (visible()) drawLive();
           }
-        } catch {
-          modelVersion = -1;
-          modelError = '模型后台连接中断';
-          if (neuralStage()) drawLive();
         }
+        setTimeout(pollOutput, 100);
       }
-      setTimeout(pollModel, 180);
+      pollOutput();
     }
     async function control(action) {
       try {
@@ -501,7 +543,10 @@
       button.addEventListener('click', () => control(button.dataset.liveAction));
     });
     poll();
-    pollModel();
+    pollBackground('/api/model', () => modelEnabled, neuralStage,
+      (frame, error) => { modelFrame = frame; modelError = error; });
+    pollBackground('/api/tracking', () => trackingEnabled, () => currentStage === 'measurement',
+      (frame, error) => { trackFrame = frame; trackError = error; });
   }
   const stages = { calibration, cloud, inference, measurement };
   const ready = new Set();

@@ -17,6 +17,8 @@ param(
     [ValidateRange(1, 16)] [int]$CpuThreads = 2,
     [ValidateRange(1, 10)] [int]$Hz = 3,
     [string]$Yolo,
+    [ValidateSet('yolo', 'board', 'manifest')] [string]$Measurement = 'yolo',
+    [string]$Target,
     [string]$SaveCalib,
     [ValidateRange(1, 65535)] [int]$Port = 8765,
     [string]$Calib,
@@ -44,8 +46,10 @@ try {
     switch ($Task) {
         'live' {
             $callArgs = @((Join-Path $PSScriptRoot 'scripts/live_server.py'), '--port', "$Port",
-                '--las2-width', "$Las2Width", '--cpu-threads', "$CpuThreads", '--hz', "$Hz")
+                '--las2-width', "$Las2Width", '--cpu-threads', "$CpuThreads", '--hz', "$Hz",
+                '--measurement', $Measurement.ToLowerInvariant())
             if ($UseCamera) { $callArgs += @('--camera', "$Camera") }
+            if ($Target) { $callArgs += @('--target', $Target) }
             foreach ($parameter in @(
                 @{Flag='--pairs'; Value=$Pairs}, @{Flag='--manifest'; Value=$Manifest},
                 @{Flag='--calib'; Value=$Calib}, @{Flag='--las2'; Value=$Las2},

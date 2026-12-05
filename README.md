@@ -1,6 +1,6 @@
 # 双目视觉实验
 
-**实时工作台。** 从仓库根目录启动后端，再打开终端打印的本机地址。标定、SGBM 点云和高精度测量随当前双目帧更新。LAS2-S 启用后单独更新，标注对应的输入帧号。没有相机时默认使用持续生成的双目标定板，也可读取本地同步图像对。启动参数、网格切换和精度验证见[实时工作台文档](docs/live.md)。
+**实时工作台。** 从仓库根目录启动后端，再打开终端打印的本机地址。标定和 SGBM 点云随当前双目帧更新。高精度测量默认使用 YOLOv8n，前端显示左右目标框、统一追踪 ID、置信度和毫米读数。YOLO 与可选的 LAS2-S 深度各自标注输入帧号。可读取双目相机或本地同步图像。无模型的标定板演示用 `-Measurement board`（Windows）或 `--measurement board`（Linux）。启动参数、网格切换和精度验证见[实时工作台文档](docs/live.md)。
 
 | 环境 | 首次准备后启动 |
 | --- | --- |
@@ -27,7 +27,7 @@
 | 双目深度推理，本文主例 | LiteAnyStereo V2 **S**，[下载 LAS2_S.pth](https://huggingface.co/tomtomtommi/LiteAnyStereoV2/resolve/main/LAS2_S.pth) | `LiteAnyStereo/checkpoints/LAS2_S.pth` |
 | FoundationStereo 对照实验 | 从 [NVlabs 发布目录](https://drive.google.com/drive/folders/1VhPebc_mMxWKccrv7pdQLTvXYVcLYpsf?usp=sharing) 下载 **11-33-40**（ViT-S）中的 `model_best_bp2.pth` 和同目录的 `cfg.yaml` | 两个文件一起放入 `FoundationStereo/pretrained_models/11-33-40/`。首次建模时 timm 还会自动缓存 [EdgeNeXt Small](https://huggingface.co/timm/edgenext_small.usi_in1k) |
 | 单目深度与双目融合，可选 | Depth Anything V2 Small 的 [ONNX 社区导出 model.onnx](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx) | 下载后命名为 `stereo-calib/models/depth_anything_v2_small.onnx` |
-| 目标检测和框内测距，可选 | Ultralytics 的 [YOLOv8n 权重 yolov8n.pt](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) | `stereo-calib/yolov8n.pt`。类别表 `stereo-calib/models/coco.names` 随项目恢复 |
+| 实时目标追踪与高精度测量 | 下载 Ultralytics 的 [YOLOv8n 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt)，按[导出步骤](docs/live.md#模型与权重)生成 ONNX | `stereo-calib/models/yolov8n.onnx` |
 
 ## Windows 10 / 11（x64，PowerShell）
 

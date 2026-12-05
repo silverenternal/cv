@@ -11,7 +11,7 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic, perf_counter
 from urllib.parse import parse_qs, urlsplit
 
-from live_pipeline import ROOT, ImagePairs, Simulation, StereoPipeline, cv2, make_board, np, read_json
+from live_pipeline import ROOT, ImagePairs, Simulation, StereoPipeline, TrackedMeasurement, cv2, make_board, np, read_json
 from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 
 DOCS = ROOT / "docs"
@@ -71,48 +71,104 @@ class LiveCamera:
             self.cap.release()
 
 
+class LatestTask:
+    """A background processor with one pending job and versioned results."""
+
+    def __init__(self, lock, stopped, process):
+        self.ready = Condition(lock)
+        self.stopped, self.process = stopped, process
+        self.job = self.frame = self.error = None
+        self.meshes = deque(maxlen=2)
+        self.version = self.generation = 0
+        self.thread = Thread(target=self.run, daemon=True)
+
+    def offer(self, *args):
+        """Replace pending work. The caller holds the workbench lock."""
+        self.job = (self.generation, args)
+        self.ready.notify()
+
+    def invalidate(self, *, clear=False):
+        """Reject pending and in-flight results while the workbench lock is held."""
+        self.generation += 1
+        self.job = None
+        if clear:
+            self.frame = self.error = None
+            self.meshes.clear()
+            self.version += 1
+
+    def snapshot(self, since):
+        with self.ready:
+            if self.version == since:
+                return None
+            return dict(version=self.version, frame=self.frame, error=self.error)
+
+    def run(self):
+        while not self.stopped.is_set():
+            with self.ready:
+                self.ready.wait_for(lambda: self.stopped.is_set() or self.job is not None)
+                if self.stopped.is_set():
+                    return
+                generation, args = self.job
+                self.job = None
+            mesh = frame = error = None
+            try:
+                frame, mesh = self.process(*args)
+            except API_ERRORS as exc:
+                error = str(exc)
+            with self.ready:
+                if generation != self.generation or self.stopped.is_set():
+                    continue
+                if mesh is not None and len(mesh[2]):
+                    self.meshes.append((frame["sequence"], mesh))
+                self.frame, self.error = frame, error
+                self.version += 1
+            if error:
+                self.stopped.wait(1)
+
+
 class Workbench:
-    def __init__(self, source, pipeline, output, hz):
+    def __init__(self, source, pipeline, output, hz, tracker=None):
         self.source, self.pipeline, self.output = source, pipeline, output
         self.interval = 1 / hz
         self.lock, self.stop = Lock(), Event()
-        self.model_ready = Condition(self.lock)
         self.commands, self.samples, self.meshes = deque(), deque(maxlen=12), deque(maxlen=3)
-        self.model_meshes = deque(maxlen=2)
         self.version, self.sequence = 0, 0
         self.frame, self.message, self.paused = None, "", False
-        self.model_job = self.model_frame = self.model_error = None
-        self.model_version = self.model_generation = 0
-        self.model_thread = Thread(target=self.run_model, daemon=True) if pipeline.las2_path else None
+        self.model = LatestTask(self.lock, self.stop, self.predict_depth) if pipeline.las2_path else None
+        self.tracker = LatestTask(self.lock, self.stop, tracker) if tracker else None
+        self.tasks = [task for task in (self.model, self.tracker) if task is not None]
+        self.measurement_epoch = 0
         self.actions = ("pause", "resume", "capture", "clear", "solve", "reset_measurement")
         self.thread = Thread(target=self.run, daemon=True)
 
     def start(self):
-        if self.model_thread:
-            self.model_thread.start()
+        for task in self.tasks:
+            task.thread.start()
         self.thread.start()
 
     def close(self):
         self.stop.set()
-        with self.model_ready:
-            self.model_ready.notify()
+        for task in self.tasks:
+            with task.ready:
+                task.ready.notify()
         self.thread.join(2)
-        if self.model_thread:
-            self.model_thread.join(2)
+        for task in self.tasks:
+            task.thread.join(2)
 
     def snapshot(self, since):
         with self.lock:
             if self.version == since:
                 return None
             return dict(version=self.version, frame=self.frame, message=self.message, paused=self.paused,
-                        source=self.source.label, sampleCount=len(self.pipeline.views), modelEnabled=self.model_thread is not None,
+                        source=self.source.label, sampleCount=len(self.pipeline.views), modelEnabled=self.model is not None,
+                        trackingEnabled=self.tracker is not None,
                         hasCalibration="rms_stereo_reprojection_error" in (self.pipeline.data or {}))
 
     def model_snapshot(self, since):
-        with self.lock:
-            if self.model_version == since:
-                return None
-            return dict(version=self.model_version, frame=self.model_frame, error=self.model_error)
+        return self.model.snapshot(since) if self.model else None
+
+    def tracking_snapshot(self, since):
+        return self.tracker.snapshot(since) if self.tracker else None
 
     def enqueue(self, request):
         name, sequence = request.get("action"), request.get("sequence")
@@ -132,8 +188,8 @@ class Workbench:
                 if name in ("pause", "resume"):
                     with self.lock:
                         self.paused = name == "pause"
-                        self.model_generation += 1
-                        self.model_job = None
+                        for task in self.tasks:
+                            task.invalidate()
                     msg = ""
                 elif name == "capture":
                     sample = next((s for seq, *s in self.samples if seq == sequence), None)
@@ -146,7 +202,10 @@ class Workbench:
                     msg = "已清空待标定样本"
                 elif name == "reset_measurement":
                     self.pipeline.reset_measurement()
+                    self.measurement_epoch += 1
                     with self.lock:
+                        if self.tracker:
+                            self.tracker.invalidate(clear=True)
                         if self.frame:
                             stages = dict(self.frame["stages"])
                             stages.pop("measurement", None)
@@ -157,10 +216,8 @@ class Workbench:
                     with self.lock:
                         self.frame = None
                         self.meshes.clear()
-                        self.model_job = self.model_frame = self.model_error = None
-                        self.model_meshes.clear()
-                        self.model_generation += 1
-                        self.model_version += 1
+                        for task in self.tasks:
+                            task.invalidate(clear=True)
                     calibration = json.dumps(data, allow_nan=False, indent=2)
                     if self.output:
                         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
@@ -195,32 +252,12 @@ class Workbench:
                             self.version += 1
             self.stop.wait(max(.015, self.interval - (monotonic() - tick)))
 
-    def run_model(self):
-        while not self.stop.is_set():
-            with self.model_ready:
-                self.model_ready.wait_for(lambda: self.stop.is_set() or self.model_job is not None)
-                if self.stop.is_set():
-                    return
-                generation, sequence, frame_id, revision, calibration, eyes = self.model_job
-                self.model_job = None
-            mesh = result = error = None
-            start = perf_counter()
-            try:
-                depth, cloud, mesh = self.pipeline.depth_and_cloud(
-                    None, sequence, neural_input=(eyes, calibration, revision))
-                result = dict(sequence=sequence, id=frame_id, revision=revision,
-                              timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud)
-            except API_ERRORS as exc:
-                error = str(exc)
-            with self.lock:
-                if generation != self.model_generation or self.paused or self.stop.is_set():
-                    continue
-                if mesh is not None and len(mesh[2]):
-                    self.model_meshes.append((sequence, mesh))
-                self.model_frame, self.model_error = result, error
-                self.model_version += 1
-            if error:
-                self.stop.wait(1)
+    def predict_depth(self, sequence, frame_id, revision, calibration, eyes):
+        start = perf_counter()
+        depth, cloud, mesh = self.pipeline.depth_and_cloud(
+            None, sequence, neural_input=(eyes, calibration, revision))
+        return dict(sequence=sequence, id=frame_id, revision=revision,
+                    timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud), mesh
 
     def process(self, frame_id, eyes, spec):
         start = perf_counter()
@@ -236,15 +273,16 @@ class Workbench:
         if rectified is not None:
             try:
                 depth, stages["cloud"], mesh = pipeline.depth_and_cloud(
-                    rectified, seq, include_depth_view=self.model_thread is None)
+                    rectified, seq, include_depth_view=self.model is None)
                 if depth is not None:
                     stages["inference"] = depth
             except API_ERRORS as exc:
                 errors.update(inference=str(exc), cloud=str(exc))
-            try:
-                stages["measurement"] = pipeline.measure(seq, eyes, detected, spec, getattr(self.source, "base", Path()), frame_id)
-            except API_ERRORS as exc:
-                errors["measurement"] = str(exc)
+            if self.tracker is None:
+                try:
+                    stages["measurement"] = pipeline.measure(seq, eyes, detected, spec, getattr(self.source, "base", Path()), frame_id)
+                except API_ERRORS as exc:
+                    errors["measurement"] = str(exc)
         else:
             errors = dict.fromkeys(("inference", "measurement", "cloud"),
                                    "需要与当前输入分辨率匹配的双目标定。")
@@ -255,13 +293,22 @@ class Workbench:
                 self.meshes.append((seq, mesh))
             self.frame = next_frame
             self.version += 1
-            if self.model_thread and rectified is not None:
-                self.model_job = (self.model_generation, seq, frame_id, pipeline.revision, pipeline.data, eyes)
-                self.model_ready.notify()
+            if self.model and rectified is not None:
+                self.model.offer(seq, frame_id, pipeline.revision, pipeline.data, eyes)
+            if self.tracker:
+                rig = pipeline.rig if rectified is not None else None
+                params = None
+                if rig:
+                    data = pipeline.data
+                    params = (np.asarray(data["left_camera_rectification_transform"]),
+                              np.asarray(data["right_camera_rectification_transform"]), pipeline.p1, pipeline.p2)
+                self.tracker.offer(seq, frame_id, pipeline.revision, self.measurement_epoch, start, eyes, rig, params)
 
     def mesh(self, sequence, neural=False):
+        if neural and self.model is None:
+            return None
         with self.lock:
-            cache = self.model_meshes if neural else self.meshes
+            cache = self.model.meshes if neural else self.meshes
             mesh = next((m for seq, m in cache if seq == sequence), None)
         if mesh is None:
             return None
@@ -311,14 +358,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif path == "/favicon.ico":
             self.send(b"", "image/x-icon", 204)
-        elif path in ("/api/frame", "/api/model"):
+        elif path in ("/api/frame", "/api/model", "/api/tracking"):
             try:
                 since = int(parse_qs(url.query).get("since", [-1])[0])
             except ValueError:
                 self.send_error(400)
                 return
             worker = self.server.workbench
-            snapshot = worker.snapshot(since) if path == "/api/frame" else worker.model_snapshot(since)
+            read = {"/api/frame": worker.snapshot, "/api/model": worker.model_snapshot,
+                    "/api/tracking": worker.tracking_snapshot}[path]
+            snapshot = read(since)
             if snapshot is None:
                 self.send(b"", "application/json", 204)
             else:
@@ -385,7 +434,9 @@ def main():
     parser.add_argument("--las2-width", type=int, default=480,
                         help="maximum LAS2-S input width, preserving aspect ratio (default: 480)")
     parser.add_argument("--cpu-threads", type=int, default=2, help="PyTorch intra-op threads for LAS2-S (default: 2)")
-    parser.add_argument("--yolo", type=Path, help="explicitly enable CPU YOLO with local YOLOv8 COCO ONNX weights")
+    parser.add_argument("--yolo", type=Path, help="replace the default stereo-calib/models/yolov8n.onnx weights")
+    parser.add_argument("--measurement", choices=("yolo", "board", "manifest"), default="yolo",
+                        help="measurement source (default: YOLOv8n detection and tracking)")
     parser.add_argument("--target", help="YOLO object class (default: keyboard)")
     parser.add_argument("--width", default=1280, type=int, help="camera width per eye")
     parser.add_argument("--height", default=720, type=int, help="camera height per eye")
@@ -401,6 +452,12 @@ def main():
     for weights, suffix in ((args.las2, ".pth"), (args.yolo, ".onnx")):
         if weights and (weights.suffix.lower() != suffix or not weights.is_file()):
             parser.error(f"Missing local model checkpoint: {weights}")
+    measurement = args.measurement
+    if measurement == "manifest" and not args.manifest:
+        parser.error("--measurement manifest requires --manifest")
+    if args.yolo and measurement != "yolo":
+        parser.error("--yolo requires --measurement yolo")
+    weights = args.yolo or ROOT / "stereo-calib/models/yolov8n.onnx"
     cv2.setNumThreads(2)
     cv2.ocl.setUseOpenCL(False)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
@@ -414,9 +471,10 @@ def main():
                 source = Simulation(make_board())
             data = read_json(args.calib) if args.calib else getattr(source, "calibration", None)
             target = args.target or getattr(source, "target", "keyboard")
-            pipeline = StereoPipeline(Path(temp), data, args.las2, args.yolo, target,
-                                      las2_width=args.las2_width, cpu_threads=args.cpu_threads)
-            worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz)
+            pipeline = StereoPipeline(Path(temp), data, args.las2, target, las2_width=args.las2_width,
+                                      cpu_threads=args.cpu_threads, measurement_mode=measurement)
+            tracking = TrackedMeasurement(weights, target) if measurement == "yolo" else None
+            worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz, tracking)
             worker.start()
             print(f"Stereo workbench: http://127.0.0.1:{server.server_port}/", flush=True)
             try:

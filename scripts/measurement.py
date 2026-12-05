@@ -122,11 +122,11 @@ def choose_fit(rig, left, right, ordered, limit):
     return good[0]
 
 
-def measurement_overlay(views, corners, result, accepted):
+def measurement_overlay(views, corners, result, accepted, *, draw_roi=True):
     panels = []
     for side, ((_, gray, box, _), observed, projected) in enumerate(zip(views, corners, result["projected_corners_px"])):
         panel = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-        if box is not None:
+        if draw_roi and box is not None:
             p = box.round().astype(int)
             cv2.rectangle(panel, tuple(p[:2]), tuple(p[2:]), (230, 155, 40), 2)
         line_color = (48, 214, 120) if accepted else (60, 60, 240)
