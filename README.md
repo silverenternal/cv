@@ -33,6 +33,8 @@
 
 ## Windows 10 / 11（x64，PowerShell）
 
+纯 CPU 部署可直接下载 ZIP。包内带安装、相机启动和离线演示入口，安装阶段需要 64 位 Python 3.12 和网络。 [Windows Release](https://github.com/silverenternal/cv/releases/latest) · [部署说明](docs/windows-package.md)
+
 安装 [Git for Windows](https://gitforwindows.org/) 和带 `py` 启动器的 [64 位 Python 3.12](https://www.python.org/downloads/windows/)。在 PowerShell 中运行以下命令。脚本创建项目专用的 `.venv-windows`，通过 Git for Windows 自带的 Bash 恢复固定版本的上游代码，之后直接使用 Windows 版 Python。全程无需手动激活环境。
 
 ```powershell

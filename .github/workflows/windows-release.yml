@@ -1,0 +1,75 @@
+name: Build Windows CPU deployment package
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, for example v0.1.0
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+      PYTHONUTF8: '1'
+      OPENCV_OPENCL_RUNTIME: disabled
+      MPLBACKEND: Agg
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build ZIP and SHA-256
+        shell: bash
+        run: python scripts/build_windows_package.py "$PACKAGE_VERSION" --output dist
+      - name: Install CPU runtime from the extracted package
+        run: |
+          $name = "cv-$env:PACKAGE_VERSION-windows-x64-cpu"
+          Expand-Archive "dist/$name.zip" -DestinationPath 'deployment test'
+          Set-Location "deployment test/$name"
+          function git { throw 'The packaged installer should work without Git.' }
+          .\setup.ps1 -Python python -Inference CPU
+          $python = '.\.venv-windows\Scripts\python.exe'
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -c "import torch, torchvision, timm; from pathlib import Path; assert torch.version.cuda is None; assert Path('LiteAnyStereo/checkpoints/LAS2_S.pth').stat().st_size > 0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise the packaged geometry and live launcher
+        run: |
+          Set-Location "deployment test/cv-$env:PACKAGE_VERSION-windows-x64-cpu"
+          $python = '.\.venv-windows\Scripts\python.exe'
+          & $python tests/make_board_pairs.py stereo-calib/runs/board
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\run.ps1 calibrate
+          .\run.ps1 cloud -Mesh
+          .\run.ps1 measure -Synthetic
+          & $python -m unittest discover -s tests -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $server = Start-Process powershell.exe -WorkingDirectory $PWD.Path -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File run.ps1 live -Measurement board' -PassThru
+          try {
+            $frame = $null
+            foreach ($attempt in 1..40) {
+              try {
+                $frame = (Invoke-RestMethod http://127.0.0.1:8765/api/frame -TimeoutSec 2).frame
+                if ($frame) { break }
+              } catch { }
+              Start-Sleep -Milliseconds 400
+            }
+            if (-not ($frame.stages.calibration -and $frame.stages.cloud -and $frame.stages.inference -and $frame.stages.measurement)) {
+              throw 'The extracted package did not publish all four stages.'
+            }
+          } finally {
+            if (-not $server.HasExited) { taskkill /PID $server.Id /T /F | Out-Null }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cpu-package
+          path: dist/
+          if-no-files-found: error
