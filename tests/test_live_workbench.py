@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -111,6 +113,32 @@ class LiveWorkbenchTests(unittest.TestCase):
         boxes = detect_onnx(net, np.zeros((360, 1280, 3), dtype=np.uint8))
         self.assertEqual(net.shape, (1, 3, 640, 640))
         self.assertEqual([b[:5] for b in boxes], [(320, 20, 960, 340, 66), (320, 20, 960, 340, 64)])
+
+    def test_live_las2_budget_uses_cpu_and_keeps_metric_scale(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Simulation(StereoPipeline(Path(temp)).board)
+            checkpoint = Path(temp) / "placeholder.pth"
+            pipeline = StereoPipeline(Path(temp), source.calibration, las2=checkpoint,
+                                      las2_width=320, cpu_threads=4)
+            _, eyes, _ = source.read(1)
+            projection = pipeline.p1.copy()
+            right_projection = pipeline.p2.copy()
+            disparity = np.full((200, 320), -500 * right_projection[0, 3] / 800, dtype=np.float32)
+            engine = Mock(P1=projection, P2=right_projection, scale=.5)
+            engine.infer.return_value = (eyes[0][::2, ::2], disparity, None, .12)
+            factory = Mock(return_value=engine)
+            torch = SimpleNamespace(set_num_threads=Mock())
+            runner = SimpleNamespace(StereoDepth=factory)
+            with patch.dict(sys.modules, {"torch": torch, "examples.run_lite_stereo_rocm": runner}):
+                depth, _, _ = pipeline.depth_and_cloud(eyes, None, 1)
+                pipeline.depth_and_cloud(eyes, None, 2)
+            factory.assert_called_once_with(Path(temp) / "active-calibration.json", checkpoint,
+                                            .5, 192, device="cpu", warmup=False)
+            torch.set_num_threads.assert_called_once_with(4)
+            self.assertEqual(depth["size"], [320, 200])
+            np.testing.assert_allclose(depth["grid"]["depth"], 800, atol=.01)
+            self.assertIn("120 ms", depth["source"])
+            self.assertIn("4 线程", depth["source"])
 
 
 if __name__ == "__main__":

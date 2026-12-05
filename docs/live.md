@@ -50,10 +50,22 @@ bash setup.sh --calib
 
 **LAS2-S 深度。** Windows 用 `.\setup.ps1 -Inference CPU` 安装 CPU 运行时并下载 `LAS2_S.pth`。Linux 用 `bash prepare.sh LiteAnyStereo`、`bash setup.sh --torch-cpu`，再把权重放到 `LiteAnyStereo/checkpoints/LAS2_S.pth`。启动时附加 `-Las2 LiteAnyStereo/checkpoints/LAS2_S.pth` 或 `--las2 LiteAnyStereo/checkpoints/LAS2_S.pth`，推理只使用 CPU。[LAS2-S 权重](https://huggingface.co/tomtomtommi/LiteAnyStereoV2/resolve/main/LAS2_S.pth)
 
+**调节 CPU 延迟。** 工作台默认用宽度上限 480 px 和 2 个 PyTorch 线程。实时演示可先用 320 px 和 4 线程，在推理面板观察模型前向耗时，用窗口顶部的每帧用时判断整条处理链延迟。480 px 保留更多细边缘和小物体细节，也可设为 384 px 折中。以 1280 × 720 单目图为例，降到 320 px 后，模型填充后的输入从 480 × 288 变为 320 × 192，输入像素约减少 56%。实际延迟取决于 CPU 和线程设置。模型输入尺寸变化时会同步缩放内参，几何尺寸测量仍读取原分辨率的两目图像。
+
+历史 Windows 测试以 960 × 540 模型输入测得单帧前向约 1.11 秒。上面的实时工作台设置还需要测帧率。[历史测试](https://github.com/silverenternal/cv/actions/runs/46423591909)
+
+```powershell
+.\run.ps1 live -Las2 LiteAnyStereo/checkpoints/LAS2_S.pth -Las2Width 320 -CpuThreads 4
+```
+
+```bash
+.venv-stereo/bin/python scripts/live_server.py --las2 LiteAnyStereo/checkpoints/LAS2_S.pth --las2-width 320 --cpu-threads 4
+```
+
 **YOLO 测量。** 如果已有 YOLOv8n 的 COCO 检测 ONNX 文件，可以附加 `-Yolo path/to/yolov8n.onnx` 或 `--yolo path/to/yolov8n.onnx`。后端使用 OpenCV DNN CPU，分别检测左右原图，然后在框内定位实际边界。Linux 启动器可用 `--target` 选择其他 COCO 类别，默认是 `keyboard`。需要从权重导出时，可在单独的 Ultralytics 环境使用以下命令。导出文件采用静态 640 × 640 输入和原始检测头输出，由应用执行 NMS。[YOLOv8n PT 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) · [Ultralytics 导出文档](https://docs.ultralytics.com/modes/export/)
 
 ```text
 yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=False opset=12 device=cpu
 ```
 
-后端默认最多处理每秒三对图。各面板在同一对图的结果就绪时更新，相机始终取最近可用的图像，速度由 CPU、分辨率和选用的模型决定。Linux 的 `--hz` 可调节处理上限。终端运行期间可用页面中的「暂停」冻结当前帧，继续后取新帧。USB 实机与真实权重的速度需在相应设备上测量。
+后端默认最多处理每秒三对图。各面板在同一对图的结果就绪时更新，相机始终取最近可用的图像，速度由 CPU、分辨率和选用的模型决定。Windows 的 `-Hz` 和 Linux 的 `--hz` 可调节处理上限。终端运行期间可用页面中的「暂停」冻结当前帧，继续后取新帧。USB 实机与真实权重的速度需在相应设备上测量。

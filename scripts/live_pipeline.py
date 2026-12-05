@@ -162,12 +162,14 @@ def make_depth_view(left, disp, depth, model, latency_ms):
 
 
 class StereoPipeline:
-    def __init__(self, temp, calibration=None, las2=None, yolo=None, target="keyboard"):
+    def __init__(self, temp, calibration=None, las2=None, yolo=None, target="keyboard",
+                 *, las2_width=480, cpu_threads=2):
         self.temp = temp
         self.board = make_board()
         self.detector = cv2.aruco.CharucoDetector(self.board)
         self.data = self.rig = self.maps = self.matcher = self.las2 = self.yolo = None
         self.las2_path, self.yolo_path, self.target = las2, yolo, target
+        self.las2_width, self.cpu_threads = las2_width, cpu_threads
         self.frames, self.views = deque(maxlen=20), []
         self.revision = 0
         if calibration:
@@ -239,23 +241,26 @@ class StereoPipeline:
         resize = [[scale], [size[1] / eyes[0].shape[0]]]
         p1[:2] *= resize
         p2[:2] *= resize
-        return left, disp, p1, p2
+        return left, disp, p1, p2, None
 
     def model_depth(self, eyes):
         if self.las2 is None:
             import torch
             from examples.run_lite_stereo_rocm import StereoDepth
-            torch.set_num_threads(2)
+            torch.set_num_threads(self.cpu_threads)
             path = self.temp / "active-calibration.json"
             path.write_text(json.dumps(self.data), encoding="utf-8")
-            scale = min(1., 480 / self.rig.left.size[0])
-            self.las2 = StereoDepth(path, self.las2_path, scale, 192, device="cpu")
+            width, height = self.rig.left.size
+            scale = min(1., self.las2_width / width)
+            if min(round(width * scale), round(height * scale)) < 64:
+                raise ValueError("LAS2-S requires both input dimensions to be at least 64 pixels")
+            self.las2 = StereoDepth(path, self.las2_path, scale, 192, device="cpu", warmup=False)
         engine = self.las2
-        left, disp, _, _ = engine.infer(*eyes)
+        left, disp, _, forward_seconds = engine.infer(*eyes)
         p1, p2 = engine.P1.copy(), engine.P2.copy()
         p1[:2] *= engine.scale
         p2[:2] *= engine.scale
-        return left, disp, p1, p2
+        return left, disp, p1, p2, forward_seconds * 1000
 
     def measure(self, seq, eyes, detected, frame, base):
         views, result, reason = None, None, None
@@ -327,12 +332,14 @@ class StereoPipeline:
         from time import perf_counter
 
         start = perf_counter()
-        left, disp, p1, p2 = self.model_depth(eyes) if self.las2_path else self.classical(rectified)
+        left, disp, p1, p2, forward_ms = self.model_depth(eyes) if self.las2_path else self.classical(rectified)
         delta = disp - (p1[0, 2] - p2[0, 2])
         depth = np.full_like(disp, np.nan)
         np.divide(-1000 * p2[0, 3], delta, out=depth, where=np.isfinite(delta) & (disp > 0) & (delta > 0))
         label = "LAS2-S · CPU 推理" if self.las2_path else "SGBM · CPU 几何匹配"
         inference = make_depth_view(left, disp, depth, label, (perf_counter() - start) * 1000)
+        if forward_ms is not None:
+            inference["source"] += f" · 模型前向 {forward_ms:.0f} ms · PyTorch {self.cpu_threads} 线程"
         step = max(3, math.ceil(left.shape[1] / 50))
         xyz, rgb, faces = depth_surface(depth / 1000, left, p1, step=step, max_depth_m=4, max_edge_m=.12)
         points = [[*pos, *col] for pos, col in zip(xyz.round(5).tolist(), rgb.tolist())]

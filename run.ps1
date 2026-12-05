@@ -13,6 +13,9 @@ param(
     [switch]$UseCamera,
     [string]$Pairs,
     [string]$Las2,
+    [ValidateRange(256, 1280)] [int]$Las2Width = 480,
+    [ValidateRange(1, 16)] [int]$CpuThreads = 2,
+    [ValidateRange(1, 10)] [int]$Hz = 3,
     [string]$Yolo,
     [string]$SaveCalib,
     [ValidateRange(1, 65535)] [int]$Port = 8765,
@@ -40,7 +43,8 @@ try {
     $resultPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Results)
     switch ($Task) {
         'live' {
-            $callArgs = @((Join-Path $PSScriptRoot 'scripts/live_server.py'), '--port', "$Port")
+            $callArgs = @((Join-Path $PSScriptRoot 'scripts/live_server.py'), '--port', "$Port",
+                '--las2-width', "$Las2Width", '--cpu-threads', "$CpuThreads", '--hz', "$Hz")
             if ($UseCamera) { $callArgs += @('--camera', "$Camera") }
             foreach ($parameter in @(
                 @{Flag='--pairs'; Value=$Pairs}, @{Flag='--manifest'; Value=$Manifest},

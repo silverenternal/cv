@@ -307,6 +307,9 @@ def main():
     parser.add_argument("--calib", type=Path)
     parser.add_argument("--save-calib", type=Path, help="write a successful interactive calibration to a new JSON path")
     parser.add_argument("--las2", type=Path, help="explicitly enable real LAS2-S inference on CPU with this checkpoint")
+    parser.add_argument("--las2-width", type=int, default=480,
+                        help="maximum LAS2-S input width, preserving aspect ratio (default: 480)")
+    parser.add_argument("--cpu-threads", type=int, default=2, help="PyTorch intra-op threads for LAS2-S (default: 2)")
     parser.add_argument("--yolo", type=Path, help="explicitly enable CPU YOLO with local YOLOv8 COCO ONNX weights")
     parser.add_argument("--target", help="YOLO object class (default: keyboard)")
     parser.add_argument("--width", default=1280, type=int, help="camera width per eye")
@@ -316,6 +319,8 @@ def main():
     args = parser.parse_args()
     if not 0 < args.hz <= 10 or not 0 <= args.port <= 65535 or not 0 < args.width <= 4096 or not 0 < args.height <= 4096:
         parser.error("Invalid port, capture resolution or processing rate (valid 0 < hz <= 10)")
+    if not 256 <= args.las2_width <= 1280 or not 1 <= args.cpu_threads <= 16:
+        parser.error("--las2-width must be 256–1280 and --cpu-threads must be 1–16")
     if args.save_calib and (args.save_calib.exists() or not args.save_calib.parent.is_dir()):
         parser.error("--save-calib requires a new file in an existing directory")
     for weights, suffix in ((args.las2, ".pth"), (args.yolo, ".onnx")):
@@ -334,7 +339,8 @@ def main():
                 source = Simulation(make_board())
             data = read_json(args.calib) if args.calib else getattr(source, "calibration", None)
             target = args.target or getattr(source, "target", "keyboard")
-            pipeline = StereoPipeline(Path(temp), data, args.las2, args.yolo, target)
+            pipeline = StereoPipeline(Path(temp), data, args.las2, args.yolo, target,
+                                      las2_width=args.las2_width, cpu_threads=args.cpu_threads)
             worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz)
             worker.thread.start()
             print(f"Stereo workbench: http://127.0.0.1:{server.server_port}/", flush=True)

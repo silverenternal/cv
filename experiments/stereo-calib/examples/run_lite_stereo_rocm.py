@@ -89,6 +89,8 @@ class StereoDepth:
         source_scale: float = 1.0,
         compile_model: bool = False,
         device: str = "cpu",
+        *,
+        warmup: bool = True,
     ):
         import torch
 
@@ -163,24 +165,23 @@ class StereoDepth:
         # and reduce pinned-host/PCIe input traffic by 4x.
         self.input_left = torch.zeros(padded_shape, device=backend, dtype=torch.uint8)
         self.input_right = torch.zeros_like(self.input_left)
-        self.host_left = torch.empty((1, 3, sh, sw), dtype=torch.uint8, pin_memory=self.use_gpu)
-        self.host_right = torch.empty_like(self.host_left, pin_memory=self.use_gpu)
-        print(f"Model warm-up for {sw}x{sh} input...", flush=True)
-        warm_t0 = time.perf_counter()
-        with torch.inference_mode(), self._precision_context():
-            # Reuse the same device buffers as live inference so Dynamo's
-            # reduce-overhead CUDA graph is fully captured before camera IO.
-            for _ in range(3 if self.compiled else 1):
-                self.model(
-                    self.input_left,
-                    self.input_right,
-                    max_disp=self.max_disp,
-                    test_mode=True,
-                    batch_features=True,
-                )
         if self.use_gpu:
-            torch.cuda.synchronize()
-        self.warmup_seconds = time.perf_counter() - warm_t0
+            self.host_left = torch.empty((1, 3, sh, sw), dtype=torch.uint8, pin_memory=True)
+            self.host_right = torch.empty_like(self.host_left, pin_memory=True)
+        else:
+            self.host_left = self.host_right = None
+        self.warmup_seconds = 0.0
+        if warmup:
+            print(f"Model warm-up for {sw}x{sh} input...", flush=True)
+            warm_t0 = time.perf_counter()
+            with torch.inference_mode(), self._precision_context():
+                # Reuse model inputs to capture the CUDA graph before camera I/O.
+                for _ in range(3 if self.compiled else 1):
+                    self.model(self.input_left, self.input_right, max_disp=self.max_disp,
+                               test_mode=True, batch_features=True)
+            if self.use_gpu:
+                torch.cuda.synchronize()
+            self.warmup_seconds = time.perf_counter() - warm_t0
         if self.use_gpu:
             torch.cuda.reset_peak_memory_stats()
 
@@ -199,14 +200,18 @@ class StereoDepth:
         right_rgb = cv2.cvtColor(right, cv2.COLOR_BGR2RGB)
 
         def update_input(im, host, device):
-            chw = np.ascontiguousarray(im.transpose(2, 0, 1))
-            host.copy_(torch.from_numpy(chw).unsqueeze(0))
-            device[
+            dest = device[
                 :,
                 :,
                 self.pad_h0:self.pad_h0 + self.out_h,
                 self.pad_w0:self.pad_w0 + self.out_w,
-            ].copy_(host, non_blocking=True)
+            ]
+            if host is None:
+                dest.copy_(torch.from_numpy(im).permute(2, 0, 1).unsqueeze(0))
+            else:
+                chw = np.ascontiguousarray(im.transpose(2, 0, 1))
+                host.copy_(torch.from_numpy(chw).unsqueeze(0))
+                dest.copy_(host, non_blocking=True)
 
         update_input(left_rgb, self.host_left, self.input_left)
         update_input(right_rgb, self.host_right, self.input_right)

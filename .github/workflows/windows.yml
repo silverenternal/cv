@@ -41,7 +41,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the native live launcher
         run: |
-          $server = Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File run.ps1 live -Port 8765' -PassThru
+          $server = Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File run.ps1 live -Port 8765 -Las2Width 320 -CpuThreads 4 -Hz 5' -PassThru
           try {
             $frame = $null
             foreach ($attempt in 1..40) {
