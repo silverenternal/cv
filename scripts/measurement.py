@@ -62,7 +62,7 @@ class View:
     edges: list | None
 
 
-def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
+def load_view(spec, camera, base, target_class, min_confidence, *, image=None, realtime=False):
     if not isinstance(spec, dict):
         raise InvalidFrame("view must contain observation fields")
     w, h = camera.size
@@ -90,7 +90,7 @@ def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
     if manual:
         corners = check_corners(spec["corners_px"], camera)
     elif box is not None and gray is not None:
-        outline, sigma, edges = roi_outline(image, box, camera, include_sigma=True)
+        outline, sigma, edges = roi_outline(image, box, camera, include_sigma=True, realtime=realtime)
         corners = check_corners(outline, camera)
     else:
         raise InvalidFrame("supply corners_px, or an image and saved detections")

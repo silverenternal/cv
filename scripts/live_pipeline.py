@@ -172,15 +172,18 @@ class MeasurementSession:
         if specs is None or rig is None:
             reason = missing_reason
         else:
+            view_name = None
             try:
-                views = [load_view(spec, cam, base, target, min_confidence, image=eye)
-                         for spec, cam, eye in zip(specs, (rig.left, rig.right), eyes)]
+                views = []
+                for view_name, spec, cam, eye in zip(("左目", "右目"), specs, (rig.left, rig.right), eyes):
+                    views.append(load_view(spec, cam, base, target, min_confidence, image=eye, realtime=True))
+                view_name = None
                 left, right = [v.corners for v in views]
                 result, right = fit_views(rig, views, 2.)
             except RejectedFit as exc:
                 result, right, reason = exc.result, exc.right, str(exc)
             except (ValueError, OSError, KeyError, TypeError, cv2.error) as exc:
-                reason = str(exc)
+                reason = f"{view_name} · {exc}" if view_name else str(exc)
         accepted = result is not None and reason is None
         entry = dict(seq=sequence, accepted=accepted, reason=reason,
                      rms=result["joint_reprojection_rms_px"] if result else None,

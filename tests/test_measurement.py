@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -12,11 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cv2
 import numpy as np
 
-from measurement import choose_fit, read_json, run, select_box
+from measurement import choose_fit, fit_views, load_view, read_json, run, select_box
 from measurement_demo import create_demo
 from measurement_geometry import (InvalidFrame, StereoRig, dimension_observation,
                                   edge_linearization, fit_rectangle, rectangle_linearization, rectangle_points,
-                                  refine_dimensions)
+                                  refine_dimensions, roi_outline)
 
 
 class StereoMeasurementTests(unittest.TestCase):
@@ -152,6 +153,43 @@ class StereoMeasurementTests(unittest.TestCase):
             self.assertTrue((output / measured["overlay"]).is_file())
         self.assertTrue(np.all(np.median(naive, axis=0) - [280, 115] > 10))
         self.assertIsNotNone(summary["length_sample_sd_mm"])
+
+    def test_live_fallback_measures_low_contrast_rectangles_in_both_polarities(self):
+        frame = read_json(self.manifest)["frames"][0]
+        views = []
+        with patch.object(cv2, "grabCut", side_effect=AssertionError("live frames must avoid graph cuts")):
+            with patch.object(cv2, "threshold", wraps=cv2.threshold) as threshold:
+                for (side, camera, sign) in (("left", self.rig.left, 1), ("right", self.rig.right, -1)):
+                    gray = cv2.imread(str(self.manifest.parent / frame[side]["image"]), cv2.IMREAD_GRAYSCALE)
+                    low_contrast = np.rint(100 + sign * (gray.astype(float) - 39) * .13).astype(np.uint8)
+                    views.append(load_view(frame[side], camera, self.manifest.parent, "keyboard", .5,
+                                           image=cv2.cvtColor(low_contrast, cv2.COLOR_GRAY2BGR), realtime=True))
+                self.assertEqual(threshold.call_count, 2)
+        fit, _ = fit_views(self.rig, views, 2.)
+        self.assertEqual(fit["edge_samples"], 96)
+        np.testing.assert_allclose([fit["length_mm"], fit["width_mm"]], [280, 115], atol=.55)
+
+    def test_live_outline_rejects_textured_background_without_graph_cut(self):
+        camera = self.rig.left
+        box = np.array([266., 162., 625., 431.])
+        rng = np.random.default_rng(16)
+        gray = rng.integers(20, 240, size=(camera.size[1], camera.size[0]), dtype=np.uint8)
+        image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        with patch.object(cv2, "grabCut", side_effect=AssertionError("live frames must avoid graph cuts")):
+            with self.assertRaises(InvalidFrame):
+                roi_outline(image, box, camera, realtime=True)
+
+    def test_live_outline_rejects_a_side_with_only_local_gradient_support(self):
+        camera = self.rig.left
+        y, x = np.indices(camera.size[::-1])
+        top_transition = np.clip((y - 166) / 20, 0., 1.)
+        plate = ((y >= 176) & (y <= 408) & (x >= 283) & (x <= 636)).astype(float)
+        faded = (x >= 405) & (x < 518) & (y < 190)
+        plate[faded] = top_transition[faded]
+        image = cv2.cvtColor(np.uint8(np.rint(60 + 26 * plate)), cv2.COLOR_GRAY2BGR)
+        box = np.array([266., 159., 653., 425.])
+        with self.assertRaisesRegex(InvalidFrame, "集中在局部"):
+            roi_outline(image, box, camera, realtime=True)
 
     def test_archived_raw_corner_rejection_preserves_diagnostics(self):
         archive = Path(__file__).resolve().parents[1] / "samples" / "keyboard"

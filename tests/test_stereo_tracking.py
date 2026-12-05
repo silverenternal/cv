@@ -287,10 +287,12 @@ class StereoTrackingTests(unittest.TestCase):
         # A blank second view destroys flow support and triggers detection again.
         measure.detector = CountedDetector()
         images[1] = np.full_like(images[1], 39)
-        packet, _ = measure(10, "lost", 1, 0, 1.6, images, self.pipeline.rig, self.transforms)
+        with patch.object(cv2, "grabCut", side_effect=AssertionError("the lost frame must not block the tracker")):
+            packet, _ = measure(10, "lost", 1, 0, 1.6, images, self.pipeline.rig, self.transforms)
         self.assertEqual(measure.detector.calls, 2)
         self.assertFalse(packet["measurement"]["accepted"])
         self.assertIsNone(packet["measurement"]["width"])
+        self.assertIn("右目 · 目标框内的边缘对比度不足", packet["measurement"]["reason"])
 
 
 if __name__ == "__main__":

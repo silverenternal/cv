@@ -344,23 +344,31 @@ def check_corners(points, camera):
     return points
 
 
-def roi_outline(image, box, camera, *, include_sigma=False):
+def roi_outline(image, box, camera, *, include_sigma=False, realtime=False):
     """Extract the exterior boundary in an ROI and intersect four robustly fitted edge lines."""
     height, width = image.shape[:2]
     x, y = np.maximum(np.floor(box[:2]).astype(int) - 5, 0)
     xx, yy = np.minimum(np.ceil(box[2:]).astype(int) + 5, [width, height])
     color_crop = image[y:yy, x:xx]
     crop = cv2.GaussianBlur(cv2.cvtColor(color_crop, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    lo, hi, _, _ = cv2.minMaxLoc(crop)
+    if hi - lo <= 15:
+        raise InvalidFrame("目标框内的边缘对比度不足。")
     edge = cv2.Canny(crop, 35, 105)
     box_area = (box[2] - box[0]) * (box[3] - box[1])
 
-    def quadrilaterals(mask):
-        contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    def quadrilaterals(mask, *, foreground=False):
+        mode = cv2.RETR_EXTERNAL if foreground else cv2.RETR_LIST
+        contours, _ = cv2.findContours(mask, mode, cv2.CHAIN_APPROX_NONE)
         candidates = []
         for c in contours:
             area = cv2.contourArea(c)
             if area < .30 * box_area:
                 continue
+            if realtime:
+                col, row, w, h = cv2.boundingRect(c)
+                if col == 0 or row == 0 or col + w == crop.shape[1] or row + h == crop.shape[0]:
+                    continue
             length = cv2.arcLength(c, True)
             poly = cv2.approxPolyDP(c, .025 * length, True).reshape(-1, 2)
             if len(poly) != 4 or not cv2.isContourConvex(poly) or cv2.contourArea(poly) < .85 * area:
@@ -370,18 +378,28 @@ def roi_outline(image, box, camera, *, include_sigma=False):
 
     candidates = quadrilaterals(edge)
     if not candidates:
-        # Rounded, occluded edge pixels can split the Canny outline. Use the saved
-        # box to seed foreground segmentation and still require real image gradients.
-        x0, y0 = np.floor(box[:2]).astype(int) - [x, y]
-        x1, y1 = np.ceil(box[2:]).astype(int) - [x, y]
-        if x0 == y0 == 0 and (y1, x1) == crop.shape:
-            raise InvalidFrame("ROI needs surrounding background for segmentation")
-        mask = np.zeros(crop.shape, np.uint8)
-        cv2.setRNGSeed(11)
-        cv2.grabCut(color_crop, mask, (int(x0), int(y0), int(x1-x0), int(y1-y0)),
-                    None, None, 3, cv2.GC_INIT_WITH_RECT)
-        candidates = quadrilaterals(np.uint8(mask % 2 * 255))
+        if realtime:
+            # Repair small gaps or seed a closed contrast boundary. Verify
+            # the seed using real gradients on the original pixel grid.
+            closed = cv2.morphologyEx(edge, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+            candidates = quadrilaterals(closed)
+            if not candidates:
+                _, bright = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+                candidates = quadrilaterals(bright, foreground=True) + quadrilaterals(255 - bright, foreground=True)
+        else:
+            # Preserve graph-cut segmentation for offline image review.
+            x0, y0 = np.floor(box[:2]).astype(int) - [x, y]
+            x1, y1 = np.ceil(box[2:]).astype(int) - [x, y]
+            if x0 == y0 == 0 and (y1, x1) == crop.shape:
+                raise InvalidFrame("ROI needs surrounding background for segmentation")
+            mask = np.zeros(crop.shape, np.uint8)
+            cv2.setRNGSeed(11)
+            cv2.grabCut(color_crop, mask, (int(x0), int(y0), int(x1-x0), int(y1-y0)),
+                        None, None, 3, cv2.GC_INIT_WITH_RECT)
+            candidates = quadrilaterals(np.uint8(mask % 2 * 255))
     if not candidates:
+        if realtime:
+            raise InvalidFrame("目标外轮廓不完整，请调整目标或光照。")
         raise InvalidFrame("no complete quadrilateral boundary in ROI")
     candidates.sort(key=lambda item: item[0], reverse=True)
     _, poly, contour = candidates[0]
@@ -395,12 +413,14 @@ def roi_outline(image, box, camera, *, include_sigma=False):
     if cv2.contourArea(poly.astype(np.float32), oriented=True) < 0:
         poly = poly[::-1]
     lines, line_support, edge_rays = [], [], []
+    focal = float(np.sqrt(camera.K[0, 0] * camera.K[1, 1]))
     for start, end in zip(poly, np.roll(poly, -1, axis=0)):
         vec = end - start
         side = np.linalg.norm(vec)
         t = ((contour - start) @ vec) / side**2
         normal = np.array([-vec[1], vec[0]]) / side
-        support = contour[(t > .12) & (t < .88) & (np.abs((contour - start) @ normal) < max(3., .025 * side))]
+        near = (t > .12) & (t < .88) & (np.abs((contour - start) @ normal) < max(3., .025 * side))
+        support, positions = contour[near], t[near]
         if len(support) < 8:
             raise InvalidFrame("insufficient edge support")
         # Locate the intensity transition between pixels, then fit in an ideal
@@ -409,18 +429,39 @@ def roi_outline(image, box, camera, *, include_sigma=False):
         sample = support[:, None, :] + offsets[None, :, None] * normal
         values = cv2.remap(crop, sample[:, :, 0].astype(np.float32), sample[:, :, 1].astype(np.float32),
                            cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(float)
-        gradients = np.abs(np.diff(values, axis=1))
-        good = gradients.sum(axis=1) > 15
+        changes = np.diff(values, axis=1)
+        gradients = np.abs(changes)
+        variation = gradients.sum(axis=1)
+        good = variation > 15
+        if realtime:
+            contrast = values[:, -1] - values[:, 0]
+            good &= (np.abs(contrast) > 15) & (np.abs(contrast) >= .55 * variation)
+            polarity = 1 if (contrast[good] > 0).sum() >= (contrast[good] < 0).sum() else -1
+            good &= polarity * contrast > 0
+            gradients = np.maximum(polarity * changes, 0)
         if good.sum() < 8:
             raise InvalidFrame("insufficient edge contrast")
-        shifts = gradients[good] @ ((offsets[1:] + offsets[:-1]) / 2) / gradients[good].sum(axis=1)
+        weights = gradients[good]
+        shifts = weights @ ((offsets[1:] + offsets[:-1]) / 2) / weights.sum(axis=1)
         raw = support[good] + shifts[:, None] * normal + [x, y]
         rays = camera.rays(raw)
         vx, vy, cx, cy = cv2.fitLine(rays.astype(np.float32), cv2.DIST_HUBER, .001, 1e-6, 1e-6).ravel()
+        if realtime:
+            errors = ((rays - [cx, cy]) @ [-vy, vx]) * focal
+            center = np.median(errors)
+            spread = 1.4826 * np.median(np.abs(errors - center))
+            inliers = np.abs(errors - center) <= np.clip(3.5 * spread, .65, 2.)
+            sections = np.searchsorted([.37, .63], positions)
+            available = np.bincount(sections, minlength=3)
+            verified = np.bincount(sections[good][inliers], minlength=3)
+            if inliers.sum() < 8 or np.any(verified < np.maximum(2, .35 * available)):
+                raise InvalidFrame("目标边缘的有效支持集中在局部，暂不输出尺寸。")
+            if not inliers.all():
+                rays = rays[inliers]
+                vx, vy, cx, cy = cv2.fitLine(rays.astype(np.float32), cv2.DIST_HUBER, .001, 1e-6, 1e-6).ravel()
         line = np.array([-vy, vx, vy * cx - vx * cy])
         lines.append(line)
         if include_sigma:
-            focal = float(np.sqrt(camera.K[0, 0] * camera.K[1, 1]))
             residuals = (rays @ line[:2] + line[2]) * focal
             noise = 1.4826 * np.median(np.abs(residuals - np.median(residuals)))
             sample_axis = rays @ [vx, vy]
