@@ -10,7 +10,8 @@ os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
 import cv2
 import numpy as np
 
-from measurement_geometry import InvalidFrame, StereoRig, check_corners, fit_rectangle, roi_outline
+from measurement_geometry import (InvalidFrame, StereoRig, check_corners, dimension_observation,
+                                  fit_rectangle, refine_dimensions, roi_outline)
 
 
 def read_json(path):
@@ -162,7 +163,7 @@ def run(calibration, manifest_file, folder, max_rms=2., min_confidence=.50):
     ids = [s["id"] for s in manifest["frames"]]
     if not all(isinstance(k, str) and k for k in ids) or len(set(ids)) != len(ids):
         raise ValueError("frame ids must be unique, non-empty strings")
-    frames = []
+    frames, observations = [], []
     for index, spec in enumerate(manifest["frames"]):
         entry = {"id": spec["id"], "accepted": False}
         try:
@@ -184,6 +185,8 @@ def run(calibration, manifest_file, folder, max_rms=2., min_confidence=.50):
             result["roi_xyxy"] = [None if v[2] is None else v[2].tolist() for v in views]
             overlay = f"overlay_{index:03d}.jpg"
             write_overlay(folder / overlay, views, (left, right), result, accepted)
+            if accepted:
+                observations.append(dimension_observation(result, left, right))
             entry.update(result, accepted=accepted, overlay=overlay)
         except (ValueError, KeyError, TypeError, FileNotFoundError, cv2.error) as exc:
             entry["reason"] = str(exc)
@@ -196,6 +199,10 @@ def run(calibration, manifest_file, folder, max_rms=2., min_confidence=.50):
             mid = float(np.median(values))
             summary.update({dim + "_mm": mid, dim + "_mad_mm": float(np.median(np.abs(np.array(values)-mid))),
                             dim + "_sample_sd_mm": float(np.std(values, ddof=1)) if len(values) > 1 else None})
+    try:
+        summary["joint_fit"] = refine_dimensions(rig, observations)
+    except np.linalg.LinAlgError:
+        summary["joint_fit"] = None
     return {"coordinate_space": "raw_pixels", "translation_unit": "m", "dimensions_unit": "mm",
             "baseline_mm": float(np.linalg.norm(rig.T)*1000), "max_rms_px": max_rms,
             "min_box_confidence": min_confidence, "min_ray_angle_deg": 1.,

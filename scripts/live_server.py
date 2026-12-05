@@ -7,7 +7,7 @@ import json
 import mimetypes
 from pathlib import Path
 import tempfile
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic, perf_counter
 from urllib.parse import parse_qs, urlsplit
 
@@ -76,19 +76,43 @@ class Workbench:
         self.source, self.pipeline, self.output = source, pipeline, output
         self.interval = 1 / hz
         self.lock, self.stop = Lock(), Event()
+        self.model_ready = Condition(self.lock)
         self.commands, self.samples, self.meshes = deque(), deque(maxlen=12), deque(maxlen=3)
+        self.model_meshes = deque(maxlen=2)
         self.version, self.sequence = 0, 0
         self.frame, self.message, self.paused = None, "", False
-        self.actions = ("pause", "resume", "capture", "clear", "solve")
+        self.model_job = self.model_frame = self.model_error = None
+        self.model_version = self.model_generation = 0
+        self.model_thread = Thread(target=self.run_model, daemon=True) if pipeline.las2_path else None
+        self.actions = ("pause", "resume", "capture", "clear", "solve", "reset_measurement")
         self.thread = Thread(target=self.run, daemon=True)
+
+    def start(self):
+        if self.model_thread:
+            self.model_thread.start()
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        with self.model_ready:
+            self.model_ready.notify()
+        self.thread.join(2)
+        if self.model_thread:
+            self.model_thread.join(2)
 
     def snapshot(self, since):
         with self.lock:
             if self.version == since:
                 return None
             return dict(version=self.version, frame=self.frame, message=self.message, paused=self.paused,
-                        source=self.source.label, sampleCount=len(self.pipeline.views),
+                        source=self.source.label, sampleCount=len(self.pipeline.views), modelEnabled=self.model_thread is not None,
                         hasCalibration="rms_stereo_reprojection_error" in (self.pipeline.data or {}))
+
+    def model_snapshot(self, since):
+        with self.lock:
+            if self.model_version == since:
+                return None
+            return dict(version=self.model_version, frame=self.model_frame, error=self.model_error)
 
     def enqueue(self, request):
         name, sequence = request.get("action"), request.get("sequence")
@@ -106,7 +130,10 @@ class Workbench:
         for name, sequence in pending:
             try:
                 if name in ("pause", "resume"):
-                    self.paused = name == "pause"
+                    with self.lock:
+                        self.paused = name == "pause"
+                        self.model_generation += 1
+                        self.model_job = None
                     msg = ""
                 elif name == "capture":
                     sample = next((s for seq, *s in self.samples if seq == sequence), None)
@@ -117,8 +144,23 @@ class Workbench:
                 elif name == "clear":
                     self.pipeline.views.clear()
                     msg = "已清空待标定样本"
+                elif name == "reset_measurement":
+                    self.pipeline.reset_measurement()
+                    with self.lock:
+                        if self.frame:
+                            stages = dict(self.frame["stages"])
+                            stages.pop("measurement", None)
+                            self.frame = dict(self.frame, stages=stages)
+                    msg = "已开始新一组尺寸测量"
                 else:
                     data = self.pipeline.solve()
+                    with self.lock:
+                        self.frame = None
+                        self.meshes.clear()
+                        self.model_job = self.model_frame = self.model_error = None
+                        self.model_meshes.clear()
+                        self.model_generation += 1
+                        self.model_version += 1
                     calibration = json.dumps(data, allow_nan=False, indent=2)
                     if self.output:
                         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
@@ -129,9 +171,6 @@ class Workbench:
                             staging.replace(self.output)
                         finally:
                             staging.unlink(missing_ok=True)
-                    with self.lock:
-                        self.frame = None
-                        self.meshes.clear()
                     msg = f"已应用新标定 · RMS {data['rms_stereo_reprojection_error']:.3f} px"
             except API_ERRORS as exc:
                 msg = str(exc)
@@ -156,6 +195,33 @@ class Workbench:
                             self.version += 1
             self.stop.wait(max(.015, self.interval - (monotonic() - tick)))
 
+    def run_model(self):
+        while not self.stop.is_set():
+            with self.model_ready:
+                self.model_ready.wait_for(lambda: self.stop.is_set() or self.model_job is not None)
+                if self.stop.is_set():
+                    return
+                generation, sequence, frame_id, revision, calibration, eyes = self.model_job
+                self.model_job = None
+            mesh = result = error = None
+            start = perf_counter()
+            try:
+                depth, cloud, mesh = self.pipeline.depth_and_cloud(
+                    None, sequence, neural_input=(eyes, calibration, revision))
+                result = dict(sequence=sequence, id=frame_id, revision=revision,
+                              timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud)
+            except API_ERRORS as exc:
+                error = str(exc)
+            with self.lock:
+                if generation != self.model_generation or self.paused or self.stop.is_set():
+                    continue
+                if mesh is not None and len(mesh[2]):
+                    self.model_meshes.append((sequence, mesh))
+                self.model_frame, self.model_error = result, error
+                self.model_version += 1
+            if error:
+                self.stop.wait(1)
+
     def process(self, frame_id, eyes, spec):
         start = perf_counter()
         self.sequence += 1
@@ -169,11 +235,14 @@ class Workbench:
         mesh = None
         if rectified is not None:
             try:
-                stages["inference"], stages["cloud"], mesh = pipeline.depth_and_cloud(eyes, rectified, seq)
+                depth, stages["cloud"], mesh = pipeline.depth_and_cloud(
+                    rectified, seq, include_depth_view=self.model_thread is None)
+                if depth is not None:
+                    stages["inference"] = depth
             except API_ERRORS as exc:
                 errors.update(inference=str(exc), cloud=str(exc))
             try:
-                stages["measurement"] = pipeline.measure(seq, eyes, detected, spec, getattr(self.source, "base", Path()))
+                stages["measurement"] = pipeline.measure(seq, eyes, detected, spec, getattr(self.source, "base", Path()), frame_id)
             except API_ERRORS as exc:
                 errors["measurement"] = str(exc)
         else:
@@ -186,10 +255,14 @@ class Workbench:
                 self.meshes.append((seq, mesh))
             self.frame = next_frame
             self.version += 1
+            if self.model_thread and rectified is not None:
+                self.model_job = (self.model_generation, seq, frame_id, pipeline.revision, pipeline.data, eyes)
+                self.model_ready.notify()
 
-    def mesh(self, sequence):
+    def mesh(self, sequence, neural=False):
         with self.lock:
-            mesh = next((m for seq, m in self.meshes if seq == sequence), None)
+            cache = self.model_meshes if neural else self.meshes
+            mesh = next((m for seq, m in cache if seq == sequence), None)
         if mesh is None:
             return None
         xyz, rgb, faces = mesh
@@ -238,20 +311,22 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif path == "/favicon.ico":
             self.send(b"", "image/x-icon", 204)
-        elif path == "/api/frame":
+        elif path in ("/api/frame", "/api/model"):
             try:
                 since = int(parse_qs(url.query).get("since", [-1])[0])
             except ValueError:
                 self.send_error(400)
                 return
-            snapshot = self.server.workbench.snapshot(since)
+            worker = self.server.workbench
+            snapshot = worker.snapshot(since) if path == "/api/frame" else worker.model_snapshot(since)
             if snapshot is None:
                 self.send(b"", "application/json", 204)
             else:
                 self.json(snapshot)
         elif path.startswith("/api/mesh/") and path.endswith(".ply"):
-            s = Path(path).stem
-            mesh = self.server.workbench.mesh(int(s)) if s.isascii() and s.isdecimal() else None
+            stem = Path(path).stem
+            seq = stem.removeprefix("las2-")
+            mesh = self.server.workbench.mesh(int(seq), neural=seq != stem) if seq.isascii() and seq.isdecimal() else None
             if mesh:
                 self.send(mesh, "application/octet-stream")
             else:
@@ -342,15 +417,14 @@ def main():
             pipeline = StereoPipeline(Path(temp), data, args.las2, args.yolo, target,
                                       las2_width=args.las2_width, cpu_threads=args.cpu_threads)
             worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz)
-            worker.thread.start()
+            worker.start()
             print(f"Stereo workbench: http://127.0.0.1:{server.server_port}/", flush=True)
             try:
                 server.serve_forever(poll_interval=.25)
             except KeyboardInterrupt:
                 pass
             finally:
-                worker.stop.set()
-                worker.thread.join(2)
+                worker.close()
         except API_ERRORS as exc:
             parser.exit(2, f"live: {exc}\n")
         finally:

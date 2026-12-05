@@ -141,3 +141,5 @@ input[type=range] { width: clamp(72px,8vw,132px); accent-color: var(--teal); min
 #live-reference { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 10px; margin-top: 14px; }
 #live-reference input { min-width: 0; padding: 3px 6px; }
 #reference-error { grid-column: 1 / -1; margin: 0; }
+#live-cloud-source { display: inline-flex; margin-bottom: 14px; }
+#live-precise button { margin-top: 6px; padding: 5px 9px; }

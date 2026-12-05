@@ -325,6 +325,11 @@
     if (overlay.getAttribute('src') !== d.overlay) overlay.src = d.overlay;
     setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
     setText('measure-rms', number(d.rms));
+    const precise = d.precise;
+    setText('precise-size', precise ? number(precise.length) + ' × ' + number(precise.width) : '—');
+    setText('precise-count', precise ?
+      `联合计算使用 ${precise.frames} 对图${precise.excluded ? `，排除 ${precise.excluded} 对离群观测` : ''}。` :
+      `已采集 ${d.preciseCount} 对通过帧，需要至少 3 对一致观测。`);
     const series = get('measure-series');
     const chart = get('frame-chart');
     const samples = d.frames.filter(f => f.accepted);
@@ -332,9 +337,10 @@
     function drawError() {
       const [length, width] = references.map(input => input.valueAsNumber);
       const signed = value => (value >= 0 ? '+' : '−') + number(Math.abs(value));
-      setText('reference-error', d.accepted && length > 0 && width > 0 ?
-        `当前偏差 ${signed(d.length - length)} / ${signed(d.width - width)} mm` :
-        '填写参照尺寸以比较当前通过帧的长宽偏差。');
+      const result = precise || (d.accepted ? d : null);
+      setText('reference-error', result && length > 0 && width > 0 ?
+        `${precise ? '多帧联合' : '当前帧'}偏差 ${signed(result.length - length)} / ${signed(result.width - width)} mm` :
+        '填写参照尺寸以比较长宽偏差。');
     }
     references.forEach((input, index) => {
       const value = d.reference ? String(d.reference[index]) : '';
@@ -378,26 +384,39 @@
   }
 
   const liveMode = location.protocol !== 'file:' && new URLSearchParams(location.search).get('live') === '1';
-  let liveFrame, paused = false, currentStage;
+  let liveFrame, modelFrame, modelError, modelEnabled, paused = false, currentStage;
   const tabs = [...document.querySelectorAll('[role=tab]')];
+  function neuralStage() {
+    return modelEnabled && (currentStage === 'inference' ||
+      (currentStage === 'cloud' && selected('cloud-source-mode') === 'neural'));
+  }
   function drawLive() {
     stageBindings?.abort();
     stageBindings = new AbortController();
     const section = get(currentStage);
     const error = section.querySelector('.live-stage-message');
-    const data = liveFrame?.stages[currentStage];
+    const neural = neuralStage();
+    const hasRectification = liveFrame?.stages.calibration?.rectified;
+    const matchingModel = hasRectification && modelFrame?.revision === liveFrame.revision;
+    const data = neural ? (matchingModel ? modelFrame[currentStage] : null) : liveFrame?.stages[currentStage];
     const available = data && (currentStage !== 'cloud' || data.points.length);
     section.classList.toggle('stage-unavailable', !available);
     error.hidden = Boolean(available);
-    error.textContent = liveFrame?.errors[currentStage] ??
+    error.textContent = (neural ? (!hasRectification ? liveFrame?.errors[currentStage] : modelError) ??
+      '等待当前标定下的 LAS2-S 输出…' : liveFrame?.errors[currentStage]) ??
       (data ? '当前帧没有有效的米制三维点。' : '等待后台处理下一对图像…');
-    if (available) (currentStage === 'measurement' ? liveMeasurement : stages[currentStage])(data);
+    if (available) {
+      const payload = neural && currentStage === 'inference' ?
+        {...data, source: `模型帧 #${modelFrame.sequence} · ${modelFrame.id} · ${data.source}`} : data;
+      (currentStage === 'measurement' ? liveMeasurement : stages[currentStage])(payload);
+    }
   }
 
   function startLive() {
     get('live-controls').hidden = false;
     get('live-calibration').hidden = false;
     get('live-reference').hidden = false;
+    get('live-precise').hidden = false;
     document.body.classList.add('live-mode');
     setText('inference-lead', '对照当前校正左图与同帧深度输出，选择位置可查看视差与毫米深度。');
     setText('measure-title', '当前帧尺寸与测量质量');
@@ -410,7 +429,8 @@
       p.className = 'notice live-stage-message';
       section.insertBefore(p, section.querySelector('.layout'));
     });
-    let version = -1, packet;
+    let version = -1, modelVersion = -1, packet;
+    radios('cloud-source-mode').forEach(input => input.addEventListener('change', drawLive));
     async function poll() {
       try {
         const response = await fetch('/api/frame?since=' + version, { signal: AbortSignal.timeout(2500) });
@@ -419,14 +439,19 @@
           packet = await response.json();
           version = packet.version;
           const changed = liveFrame?.sequence !== packet.frame?.sequence;
+          const revised = liveFrame?.revision !== packet.frame?.revision || modelEnabled !== packet.modelEnabled ||
+            !!liveFrame?.stages.calibration?.rectified !== !!packet.frame?.stages.calibration?.rectified;
           liveFrame = packet.frame;
+          modelEnabled = packet.modelEnabled;
           paused = packet.paused;
           setText('live-source', packet.source);
           setText('live-pause', paused ? '继续' : '暂停');
           get('live-cal-download').hidden = !packet.hasCalibration;
+          get('live-cloud-source').hidden = !modelEnabled;
           document.querySelector('[data-live-action="capture"]').disabled = !liveFrame;
           document.querySelector('[data-live-action="solve"]').disabled = packet.sampleCount < 8;
-          if (changed) drawLive();
+          if (revised || (changed && !neuralStage()) ||
+              (currentStage === 'measurement' && !liveFrame?.stages.measurement)) drawLive();
           source('live-message', packet.message);
         }
         setText('live-frame', liveFrame ?
@@ -437,7 +462,27 @@
         version = -1;
         setText('live-frame', '后台连接中断 · 显示最后收到的帧');
       }
-      setTimeout(poll, 180);
+      setTimeout(poll, 90);
+    }
+    async function pollModel() {
+      if (modelEnabled) {
+        try {
+          const response = await fetch('/api/model?since=' + modelVersion, {signal: AbortSignal.timeout(2500)});
+          if (!response.ok) throw new Error(response.statusText);
+          if (response.status !== 204) {
+            const packet = await response.json();
+            modelVersion = packet.version;
+            modelFrame = packet.frame;
+            modelError = packet.error;
+            if (neuralStage()) drawLive();
+          }
+        } catch {
+          modelVersion = -1;
+          modelError = '模型后台连接中断';
+          if (neuralStage()) drawLive();
+        }
+      }
+      setTimeout(pollModel, 180);
     }
     async function control(action) {
       try {
@@ -456,6 +501,7 @@
       button.addEventListener('click', () => control(button.dataset.liveAction));
     });
     poll();
+    pollModel();
   }
   const stages = { calibration, cloud, inference, measurement };
   const ready = new Set();

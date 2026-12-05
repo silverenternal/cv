@@ -14,7 +14,8 @@ import numpy as np
 
 from measurement import choose_fit, read_json, run, select_box
 from measurement_demo import create_demo
-from measurement_geometry import InvalidFrame, StereoRig, rectangle_points
+from measurement_geometry import (InvalidFrame, StereoRig, dimension_observation,
+                                  rectangle_linearization, rectangle_points, refine_dimensions)
 
 
 class StereoMeasurementTests(unittest.TestCase):
@@ -36,6 +37,38 @@ class StereoMeasurementTests(unittest.TestCase):
         result, _ = choose_fit(self.rig, left, right, True, .1)
         np.testing.assert_allclose([result["length_mm"], result["width_mm"]], [280, 115], atol=1e-5)
         self.assertLess(result["joint_reprojection_rms_px"], 1e-6)
+
+    def test_geometry_derivatives_match_numerical_projection(self):
+        pose = np.array([.42, -.24, .31, .02, .03, .81, .28, .115])
+        observed = self.rig.projections(rectangle_points(pose))
+        _, jac = rectangle_linearization(self.rig, pose, observed)
+        steps = np.eye(8) * 1e-6
+        finite = np.column_stack([
+            ((self.rig.projections(rectangle_points(pose + step))
+              - self.rig.projections(rectangle_points(pose - step))) / 2e-6).ravel()
+            for step in steps
+        ])
+        np.testing.assert_allclose(jac, finite, atol=1e-6)
+
+    def test_joint_noisy_multiview_fit_improves_mean_error_and_excludes_outliers(self):
+        median_errors, joint_errors = [], []
+        for seed in range(16):
+            rng = np.random.default_rng(seed)
+            observations = []
+            for index in range(8):
+                sizes = [.28, .115] if index < 7 else [.29, .122]
+                pose = np.r_[rng.uniform(-.23, .23, 3), [.015, .005, .50 + .17 * index], sizes]
+                pixels = self.rig.projections(rectangle_points(pose)) + rng.normal(0, .36, (2, 4, 2))
+                # A cyclic change of the first observed corner swaps the local rectangle axes.
+                pixels = np.roll(pixels, index % 2, axis=1)
+                fit, right = choose_fit(self.rig, *pixels, True, 2)
+                observations.append(dimension_observation(fit, pixels[0], right))
+            median = np.median([pose[6:] * 1000 for pose, _ in observations], axis=0)
+            joint = refine_dimensions(self.rig, observations)
+            self.assertGreaterEqual(joint["excluded"], 1)
+            median_errors.append(abs(median - [280, 115]))
+            joint_errors.append(abs(np.array([joint["length"], joint["width"]]) - [280, 115]))
+        self.assertTrue(np.all(np.mean(joint_errors, axis=0) < np.mean(median_errors, axis=0) * .9))
 
     def test_uncertain_correspondence_and_far_object_rejected(self):
         xyz = rectangle_points(np.array([.18, .12, .02, .02, .03, .85, .28, .115]))

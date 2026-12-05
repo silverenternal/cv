@@ -36,6 +36,11 @@ class Camera:
     def project(self, xyz):
         return cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), self.K, self.D)[0].reshape(-1, 2)
 
+    def project_with_jacobian(self, xyz):
+        projected, jacobian = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), self.K, self.D)
+        # Camera translation adds directly to XYZ, so columns 3:6 give d(pixel)/d(XYZ).
+        return projected.reshape(-1, 2), jacobian[:, 3:6].reshape(-1, 2, 3)
+
 
 class StereoRig:
     def __init__(self, data):
@@ -70,11 +75,26 @@ class StereoRig:
         return xyz, angles
 
 
+RECTANGLE = np.array([[-.5, -.5, 0], [.5, -.5, 0], [.5, .5, 0], [-.5, .5, 0]])
+
+
 def rectangle_points(params):
     rot = cv2.Rodrigues(params[:3])[0]
-    a, b = params[6:8] / 2
-    local = np.array([[-a, -b, 0], [a, -b, 0], [a, b, 0], [-a, b, 0]])
-    return local @ rot.T + params[3:6]
+    return (RECTANGLE * [*params[6:8], 1]) @ rot.T + params[3:6]
+
+
+def rectangle_linearization(rig, pose, observed):
+    rotation, derivative = cv2.Rodrigues(pose[:3])
+    local = RECTANGLE * [*pose[6:8], 1.]
+    xyz = local @ rotation.T + pose[3:6]
+    xyz_jac = np.empty((4, 3, 8))
+    xyz_jac[:, :, :3] = np.einsum("nj,kij->nik", local, derivative.reshape(3, 3, 3))
+    xyz_jac[:, :, 3:6] = np.eye(3)
+    xyz_jac[:, :, 6:8] = RECTANGLE[:, None, :2] * rotation[:, :2]
+    left, left_jac = rig.left.project_with_jacobian(xyz)
+    right, right_jac = rig.right.project_with_jacobian(xyz @ rig.R.T + rig.T)
+    jacobian = np.concatenate((left_jac @ xyz_jac, right_jac @ rig.R @ xyz_jac)).reshape(16, 8)
+    return (np.stack((left, right)) - observed).reshape(16), jacobian
 
 
 def fit_rectangle(rig, left, right):
@@ -96,12 +116,9 @@ def fit_rectangle(rig, left, right):
     def residual(p):
         return (rig.projections(rectangle_points(p)) - observed).ravel()
 
-    step_size = np.array([1e-6] * 8)
     damping = 1e-3
+    errors, jac = rectangle_linearization(rig, pose, observed)
     for _ in range(35):
-        errors = residual(pose)
-        jac = np.column_stack([(residual(pose + delta) - errors) / step_size[i]
-                               for i, delta in enumerate(np.diag(step_size))])
         H = jac.T @ jac
         delta = np.linalg.solve(H + damping * np.diag(np.maximum(np.diag(H), 1)), -(jac.T @ errors))
         trial = pose + delta
@@ -110,6 +127,7 @@ def fit_rectangle(rig, left, right):
             damping = max(damping / 3, 1e-9)
             if np.linalg.norm(delta) < 1e-8:
                 break
+            errors, jac = rectangle_linearization(rig, pose, observed)
         else:
             damping *= 5
             if damping > 1e9:
@@ -128,7 +146,84 @@ def fit_rectangle(rig, left, right):
         "triangulated_opposite_sides_mm": (sides * 1000).tolist(),
         "fitted_corners_left_camera_mm": (fitted * 1000).tolist(),
         "projected_corners_px": pix.tolist(),
+        "rectangle_pose_left_m": pose.tolist(),
     }
+
+
+def dimension_observation(result, left, right):
+    """Canonicalize each fitted pose so its first edge is the longer dimension."""
+    pose = np.asarray(result["rectangle_pose_left_m"], dtype=float)
+    observed = np.stack((left, right))
+    if pose[6] < pose[7]:
+        rotate_quarter_turn = np.array([[0., -1, 0], [1, 0, 0], [0, 0, 1]])
+        rotation = cv2.Rodrigues(pose[:3])[0] @ rotate_quarter_turn
+        pose[:3] = cv2.Rodrigues(rotation)[0].ravel()
+        pose[6:] = pose[6:][::-1]
+        observed = np.roll(observed, -1, axis=1)
+    return pose, observed
+
+
+def refine_dimensions(rig, observations):
+    """Fit shared dimensions and independent poses in the original image planes."""
+    if len(observations) < 3:
+        return None
+    dimensions = np.array([pose[6:] for pose, _ in observations])
+    center = np.median(dimensions, axis=0)
+    mad = np.median(np.abs(dimensions - center), axis=0)
+    limits = np.maximum(.0015, np.minimum(np.maximum(.03 * center, .003), 3.5 * 1.4826 * mad))
+    keep = (np.abs(dimensions - center) <= limits).all(axis=1)
+    selected = [item for item, valid in zip(observations, keep) if valid]
+    if len(selected) < 3:
+        return None
+    sizes = np.median(dimensions[keep], axis=0)
+    poses = np.array([pose[:6] for pose, _ in selected])
+    pixels = [observed for _, observed in selected]
+    damping = 1e-4
+
+    def loss(residuals):
+        distance = np.linalg.norm(residuals.reshape(-1, 2), axis=1)
+        return np.where(distance <= 1., .5 * distance**2, distance - .5).sum()
+
+    for _ in range(8):
+        normal = np.zeros((2, 2))
+        gradient = np.zeros(2)
+        local_steps = []
+        current_loss = 0.
+        for pose, observed in zip(poses, pixels):
+            errors, jac = rectangle_linearization(rig, np.r_[pose, sizes], observed)
+            current_loss += loss(errors)
+            distance = np.linalg.norm(errors.reshape(-1, 2), axis=1)
+            weight = np.repeat(np.sqrt(1. / np.maximum(1., distance)), 2)
+            weighted = jac * weight[:, None]
+            P, S = weighted[:, :6], weighted[:, 6:]
+            error = errors * weight
+            local = P.T @ P
+            cross = P.T @ S
+            marginal = np.linalg.solve(local + damping * np.diag(np.maximum(np.diag(local), 1.)),
+                                       np.column_stack((-P.T @ error, cross)))
+            offset, response = marginal[:, 0], marginal[:, 1:]
+            normal += S.T @ S - cross.T @ response
+            gradient += -S.T @ error - cross.T @ offset
+            local_steps.append((offset, response))
+        delta = np.linalg.solve(normal + damping * np.diag(np.maximum(np.diag(normal), 1.)), gradient)
+        next_sizes = sizes + delta
+        next_poses = poses + np.array([offset - response @ delta for offset, response in local_steps])
+        trial_loss = 0.
+        for pose, observed in zip(next_poses, pixels):
+            xyz = rectangle_points(np.r_[pose, next_sizes])
+            if min(xyz[:, 2].min(), (xyz @ rig.R.T + rig.T)[:, 2].min()) <= 0:
+                trial_loss = np.inf
+                break
+            trial_loss += loss(rig.projections(xyz) - observed)
+        if min(next_sizes) > 0 and trial_loss <= current_loss:
+            poses, sizes = next_poses, next_sizes
+            damping = max(damping / 4, 1e-9)
+            if np.linalg.norm(delta) < 1e-7:
+                break
+        else:
+            damping *= 10
+    return dict(length=float(max(sizes) * 1000), width=float(min(sizes) * 1000),
+                frames=len(selected), excluded=len(observations) - len(selected))
 
 
 def check_corners(points, camera):

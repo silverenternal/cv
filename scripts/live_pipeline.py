@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from measurement import RejectedFit, choose_fit, load_view, measurement_overlay, read_json
-from measurement_geometry import InvalidFrame, StereoRig
+from measurement_geometry import InvalidFrame, StereoRig, dimension_observation, refine_dimensions
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "stereo-calib"))
@@ -170,7 +170,10 @@ class StereoPipeline:
         self.data = self.rig = self.maps = self.matcher = self.las2 = self.yolo = None
         self.las2_path, self.yolo_path, self.target = las2, yolo, target
         self.las2_width, self.cpu_threads = las2_width, cpu_threads
+        self.model_revision = None
         self.frames, self.views = deque(maxlen=20), []
+        self.observations = {}
+        self.precise = None
         self.revision = 0
         if calibration:
             self.configure(calibration)
@@ -190,9 +193,13 @@ class StereoPipeline:
                            right_camera_rectification_transform=r2.tolist(), projection_matrix_left=p1.tolist(),
                            projection_matrix_right=p2.tolist(), perspective_transformation_matrix_Q=q.tolist())
         self.rig, self.data, self.maps, self.p1, self.p2 = rig, calibration, maps, p1, p2
-        self.las2 = None
-        self.frames.clear()
+        self.reset_measurement()
         self.revision += 1
+
+    def reset_measurement(self):
+        self.frames.clear()
+        self.observations.clear()
+        self.precise = None
 
     def corners(self, eyes):
         result = []
@@ -243,18 +250,19 @@ class StereoPipeline:
         p2[:2] *= resize
         return left, disp, p1, p2, None
 
-    def model_depth(self, eyes):
-        if self.las2 is None:
+    def model_depth(self, eyes, calibration, revision):
+        if self.las2 is None or self.model_revision != revision:
             import torch
             from examples.run_lite_stereo_rocm import StereoDepth
             torch.set_num_threads(self.cpu_threads)
             path = self.temp / "active-calibration.json"
-            path.write_text(json.dumps(self.data), encoding="utf-8")
-            width, height = self.rig.left.size
+            path.write_text(json.dumps(calibration), encoding="utf-8")
+            height, width = eyes[0].shape[:2]
             scale = min(1., self.las2_width / width)
             if min(round(width * scale), round(height * scale)) < 64:
                 raise ValueError("LAS2-S requires both input dimensions to be at least 64 pixels")
             self.las2 = StereoDepth(path, self.las2_path, scale, 192, device="cpu", warmup=False)
+            self.model_revision = revision
         engine = self.las2
         left, disp, _, forward_seconds = engine.infer(*eyes)
         p1, p2 = engine.P1.copy(), engine.P2.copy()
@@ -262,7 +270,7 @@ class StereoPipeline:
         p2[:2] *= engine.scale
         return left, disp, p1, p2, forward_seconds * 1000
 
-    def measure(self, seq, eyes, detected, frame, base):
+    def measure(self, seq, eyes, detected, frame, base, frame_id):
         views, result, reason = None, None, None
         try:
             if self.yolo_path:
@@ -300,10 +308,19 @@ class StereoPipeline:
                      length=result["length_mm"] if accepted else None,
                      width=result["width_mm"] if accepted else None)
         self.frames.append(entry)
+        if accepted and frame_id not in self.observations:
+            self.observations[frame_id] = dimension_observation(result, l, r)
+            if len(self.observations) > 8:
+                self.observations.pop(next(iter(self.observations)))
+            try:
+                self.precise = refine_dimensions(self.rig, list(self.observations.values()))
+            except np.linalg.LinAlgError:
+                self.precise = None
         overlay = measurement_overlay(views, (l, r), result, accepted) if result else np.hstack(eyes)
         reference = None if self.yolo_path or frame else [round(cells * BoardConfig.SQUARE_LENGTH * 1000, 3)
                                                           for cells in (7, 4)]
         return dict(**entry, frames=list(self.frames), overlay=jpeg(overlay), reference=reference,
+                    precise=self.precise, preciseCount=len(self.observations),
                     method="YOLO 实时检测" if self.yolo_path else "输入标注" if frame else "标定板四角")
 
     def calibration_view(self, eyes, detected):
@@ -319,30 +336,37 @@ class StereoPipeline:
 
         if calibrated:
             rectified = [cv2.remap(image, *mapping, cv2.INTER_LINEAR) for image, mapping in zip(eyes, self.maps)]
-            corrected = self.corners(rectified)
-            ids = sorted(set(ids) & corrected[0].keys() & corrected[1].keys())
-            after = pairs(corrected)
+            after = []
+            if ids:
+                cameras = (self.rig.left, self.rig.right)
+                keys = ("left_camera_rectification_transform", "right_camera_rectification_transform")
+                res = [cv2.undistortPoints(np.asarray([points[i] for i in ids]), cam.K, cam.D,
+                                           R=np.asarray(self.data[key]), P=proj).reshape(-1, 2)
+                       for points, cam, key, proj in zip(detected, cameras, keys, (self.p1, self.p2))]
+                after = np.hstack(res).astype(float).round(2).tolist()
         return dict(size=[width, height], ids=ids, raw=[jpeg(im) for im in eyes], before=pairs(detected),
                     rectified=[jpeg(im) for im in rectified] if calibrated else None, after=after,
                     baselineMm=float(np.linalg.norm(self.rig.T) * 1000) if calibrated else None,
                     rms=self.data.get("rms_stereo_reprojection_error") if calibrated else None,
                     source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified
 
-    def depth_and_cloud(self, eyes, rectified, sequence):
+    def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True):
         from time import perf_counter
 
         start = perf_counter()
-        left, disp, p1, p2, forward_ms = self.model_depth(eyes) if self.las2_path else self.classical(rectified)
+        values = self.model_depth(*neural_input) if neural_input else self.classical(rectified)
+        left, disp, p1, p2, forward_ms = values
         delta = disp - (p1[0, 2] - p2[0, 2])
         depth = np.full_like(disp, np.nan)
         np.divide(-1000 * p2[0, 3], delta, out=depth, where=np.isfinite(delta) & (disp > 0) & (delta > 0))
-        label = "LAS2-S · CPU 推理" if self.las2_path else "SGBM · CPU 几何匹配"
-        inference = make_depth_view(left, disp, depth, label, (perf_counter() - start) * 1000)
+        label = "LAS2-S · CPU 推理" if neural_input else "SGBM · CPU 几何匹配"
+        inference = make_depth_view(left, disp, depth, label, (perf_counter() - start) * 1000) if include_depth_view else None
         if forward_ms is not None:
             inference["source"] += f" · 模型前向 {forward_ms:.0f} ms · PyTorch {self.cpu_threads} 线程"
         step = max(3, math.ceil(left.shape[1] / 50))
         xyz, rgb, faces = depth_surface(depth / 1000, left, p1, step=step, max_depth_m=4, max_edge_m=.12)
         points = [[*pos, *col] for pos, col in zip(xyz.round(5).tolist(), rgb.tolist())]
-        cloud = dict(points=points, faces=faces.tolist(), meshUrl=f"/api/mesh/{sequence}.ply" if len(faces) else None,
-                     source=f"当前帧 · {label} · 每 {step} px 采样 · 0–4 m")
+        mesh_id = f"las2-{sequence}" if neural_input else str(sequence)
+        cloud = dict(points=points, faces=faces.tolist(), meshUrl=f"/api/mesh/{mesh_id}.ply" if len(faces) else None,
+                     source=f"帧 #{sequence} · {label} · 每 {step} px 采样 · 0–4 m")
         return inference, cloud, (xyz, rgb, faces)

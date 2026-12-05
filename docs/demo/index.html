@@ -67,6 +67,10 @@
   <section id="cloud" role="tabpanel" aria-labelledby="tab-cloud" hidden>
     <h2>从深度恢复可旋转的三维表面</h2>
     <p class="lead">改变视角观察前后层次，切换网格可检查相邻采样点组成的三角面。</p>
+    <fieldset id="live-cloud-source" class="seg" hidden><legend class="sr">网格深度来源</legend>
+      <label><input type="radio" name="cloud-source-mode" value="current" checked>当前帧 · SGBM</label>
+      <label><input type="radio" name="cloud-source-mode" value="neural">最近推理帧 · LAS2-S</label>
+    </fieldset>
     <div class="layout">
       <div class="panel">
         <div class="toolbar"><h3>几何投影</h3><fieldset class="seg"><legend class="sr">几何显示方式</legend><label><input type="radio" name="cloud-mode" value="points" checked>点云</label><label><input type="radio" name="cloud-mode" value="faces">三角网格</label></fieldset></div>
@@ -120,6 +124,8 @@
         <div class="metric"><dt>直接拟合的长 × 宽</dt><dd class="compact"><output id="measure-size">—</output> <small>mm</small></dd></div>
         <div><dt>边缘拟合 RMS</dt><dd><output id="measure-rms">—</output> <small>px</small></dd></div>
         <div><dt>所选统计量的帧间样本标准差</dt><dd><output id="measure-sd">—</output> <small>mm</small></dd></div>
+        <div id="live-precise" hidden><dt>多帧联合尺寸</dt><dd class="compact"><output id="precise-size">—</output> <small>mm</small></dd>
+          <p id="precise-count"></p><button data-live-action="reset_measurement" type="button">开始新一组</button></div>
       </dl>
       <fieldset id="live-reference" hidden><legend>参照尺寸（mm）</legend>
         <label for="reference-length">长边</label><input id="reference-length" type="number" min="0" step="any">

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from live_pipeline import Simulation, StereoPipeline
+from live_server import Workbench
 from examples.yolo_stereo_distance import detect_onnx
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
@@ -130,8 +132,8 @@ class LiveWorkbenchTests(unittest.TestCase):
             torch = SimpleNamespace(set_num_threads=Mock())
             runner = SimpleNamespace(StereoDepth=factory)
             with patch.dict(sys.modules, {"torch": torch, "examples.run_lite_stereo_rocm": runner}):
-                depth, _, _ = pipeline.depth_and_cloud(eyes, None, 1)
-                pipeline.depth_and_cloud(eyes, None, 2)
+                depth, _, _ = pipeline.depth_and_cloud(None, 1, neural_input=(eyes, pipeline.data, pipeline.revision))
+                pipeline.depth_and_cloud(None, 2, neural_input=(eyes, pipeline.data, pipeline.revision))
             factory.assert_called_once_with(Path(temp) / "active-calibration.json", checkpoint,
                                             .5, 192, device="cpu", warmup=False)
             torch.set_num_threads.assert_called_once_with(4)
@@ -139,6 +141,49 @@ class LiveWorkbenchTests(unittest.TestCase):
             np.testing.assert_allclose(depth["grid"]["depth"], 800, atol=.01)
             self.assertIn("120 ms", depth["source"])
             self.assertIn("4 线程", depth["source"])
+
+    def test_geometry_advances_while_model_is_busy_and_queue_keeps_latest(self):
+        begin, release = Event(), Event()
+        with tempfile.TemporaryDirectory() as temp:
+            pipeline = StereoPipeline(Path(temp), las2=Path(temp) / "not-used.pth")
+            source = Simulation(pipeline.board)
+            pipeline.configure(source.calibration)
+            original = pipeline.depth_and_cloud
+            jobs = []
+
+            def depth(rectified, sequence, *, neural_input=None, include_depth_view=True):
+                if neural_input is None:
+                    return original(rectified, sequence, include_depth_view=include_depth_view)
+                jobs.append(sequence)
+                if len(jobs) == 1:
+                    begin.set()
+                    release.wait(10)
+                return {"from": sequence}, {"from": sequence}, None
+
+            def wait(predicate):
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return
+                    time.sleep(.015)
+                self.fail("Timed out waiting for worker")
+
+            worker = Workbench(source, pipeline, None, 8)
+            with patch.object(pipeline, "depth_and_cloud", side_effect=depth):
+                worker.start()
+                try:
+                    self.assertTrue(begin.wait(5))
+                    wait(lambda: worker.frame["sequence"] >= jobs[0] + 3)
+                    self.assertIsNone(worker.model_snapshot(-1)["frame"])
+                    self.assertIn("measurement", worker.frame["stages"])
+                    self.assertIn("SGBM", worker.frame["stages"]["cloud"]["source"])
+                    release.set()
+                    wait(lambda: len(jobs) > 1 and worker.model_snapshot(-1)["frame"] is not None)
+                    self.assertGreaterEqual(jobs[1], jobs[0] + 3)
+                    self.assertLessEqual(worker.model_snapshot(-1)["frame"]["sequence"], worker.frame["sequence"])
+                finally:
+                    release.set()
+                    worker.close()
 
 
 if __name__ == "__main__":
