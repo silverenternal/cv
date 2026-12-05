@@ -161,6 +161,41 @@ class LiveWorkbenchTests(unittest.TestCase):
             self.assertIn("120 ms", depth["source"])
             self.assertIn("4 线程", depth["source"])
 
+    def test_neural_measurement_only_runs_geometry_for_requested_preview_or_calibration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pipeline = StereoPipeline(Path(temp), las2=Path(temp) / "unused.pth", measurement_mode="neural")
+            source = Simulation(pipeline.board)
+            pipeline.configure(source.calibration)
+            worker = Workbench(source, pipeline, None, 8, lambda *_: (None, None))
+            with (patch.object(pipeline, "corners", wraps=pipeline.corners) as corners,
+                  patch.object(pipeline, "rectify", wraps=pipeline.rectify) as rectify,
+                  patch.object(pipeline, "classical", wraps=pipeline.classical) as sgbm):
+                worker.snapshot(-1, "status")
+                worker.process(*source.read(1))
+                self.assertTrue(worker.frame["calibrated"])
+                self.assertEqual(worker.frame["stages"], {})
+                self.assertEqual((corners.call_count, rectify.call_count, sgbm.call_count), (0, 0, 0))
+                self.assertIsNotNone(worker.tracker.job)
+                worker.paused = True
+                worker.snapshot(-1, "cloud")
+                worker.refresh_previews()
+                worker.refresh_previews()
+                self.assertEqual(worker.frame["sequence"], 1)
+                self.assertTrue(worker.frame["stages"]["cloud"]["faces"])
+                self.assertEqual((corners.call_count, rectify.call_count, sgbm.call_count), (0, 1, 1))
+                worker.snapshot(-1, "calibration")
+                worker.refresh_previews()
+                self.assertEqual(worker.frame["sequence"], 1)
+                self.assertGreater(len(worker.frame["stages"]["calibration"]["ids"]), 12)
+                self.assertEqual((corners.call_count, rectify.call_count, sgbm.call_count), (1, 2, 1))
+                worker.paused = False
+                worker.preview_until.clear()
+                worker.auto.start(24.3, time.perf_counter())
+                worker.process(*source.read(2))
+                self.assertEqual(worker.frame["stages"], {})
+                self.assertEqual((corners.call_count, rectify.call_count, sgbm.call_count), (2, 2, 1))
+                self.assertGreater(len(worker.auto.views), 0)
+
     def test_geometry_advances_while_model_is_busy_and_queue_keeps_latest(self):
         begin, release = Event(), Event()
         with tempfile.TemporaryDirectory() as temp:

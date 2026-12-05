@@ -360,8 +360,11 @@
       source('track-appearance', Number.isFinite(track.appearance) ? `纹理一致性 ${number(track.appearance)}` : '');
       get('tracker-status').dataset.state = d.accepted ? 'accepted' : track.state;
       ['left', 'right'].forEach((side, index) => {
-        get(`track-${side}-image`).src = track.images[index];
+        const image = get(`track-${side}-image`);
         const svg = get(`track-${side}-boxes`);
+        if (svg.dataset.frame === String(d.seq) && image.getAttribute('src') === track.images[index]) return;
+        svg.dataset.frame = String(d.seq);
+        image.src = track.images[index];
         svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
         const selectedBox = track.boxes[index].find(box => box.tracked);
         const previous = track.source === 'flow' ? ' · 上次检测' : '';
@@ -382,8 +385,9 @@
     setText('measure-size-label', d.neural ? '深度融合长 × 宽' : '直接拟合的长 × 宽');
     const depthInput = d.modelWindow ? `目标窗口 ${d.modelWindow.join(' × ')} px` :
       d.fullFrameRetry ? '全幅复核' : '全幅输入';
+    const depthFrame = d.modelSequence < d.seq ? '最近通过复核' : '当前帧';
     source('measure-depth-check', d.neural && d.accepted ?
-      `模型帧 #${d.modelSequence} · ${depthInput} · ${d.modelTimeMs} ms · ${d.depthSamples} 点 · 最低分区覆盖 ${Math.round(100 * d.worstCoverage)}% · 平面离散 ${number(d.depthScatter)} mm` :
+      `${depthFrame} · 模型帧 #${d.modelSequence} · ${depthInput} · ${d.modelTimeMs} ms · ${d.depthSamples} 点 · 最低分区覆盖 ${Math.round(100 * d.worstCoverage)}% · 平面离散 ${number(d.depthScatter)} mm` :
       d.pendingFusion ? '正在等待同一目标的 LAS2-S 深度。' : '');
     setText('measure-rms', number(d.rms));
     get('measure-uncertainty').hidden = !d.sigma;
@@ -391,7 +395,7 @@
     const precise = d.precise;
     setText('precise-size', precise ? number(precise.length) + ' × ' + number(precise.width) : '—');
     setText('precise-count', precise ?
-      `联合计算使用 ${precise.frames} 对图${precise.excluded ? `，排除 ${precise.excluded} 对离群观测` : ''}。` :
+      `多帧估计使用 ${precise.frames} 对图${precise.excluded ? `，排除 ${precise.excluded} 对离群观测` : ''}。` :
       `已采集 ${d.preciseCount} 对通过帧，需要至少 3 对一致观测。`);
     const series = get('measure-series');
     const chart = get('frame-chart');
@@ -479,6 +483,7 @@
       if (tracking && neuralMeasurement) {
         const validTrack = data.tracking.state === 'tracking' && data.accepted;
         const fused = validTrack && matchingModel && modelFrame.fused?.trackId === data.tracking.id &&
+          modelFrame.fused.verifiedSince === data.tracking.verifiedSince &&
           modelFrame.sequence <= data.seq ? modelFrame.fused : null;
         payload = {...data, ...fused, seq: data.seq, neural: true, method: 'YOLOv8n + LAS2-S 深度融合',
           accepted: Boolean(fused?.accepted), length: fused?.length, width: fused?.width,
@@ -525,6 +530,8 @@
           version = packet.version;
           lastView = view;
           const changed = liveFrame?.sequence !== packet.frame?.sequence;
+          const productChanged = Boolean(liveFrame?.stages[view]) !== Boolean(packet.frame?.stages[view]) ||
+            liveFrame?.errors[view] !== packet.frame?.errors[view];
           const revised = liveFrame?.revision !== packet.frame?.revision || modelEnabled !== packet.modelEnabled ||
             trackingEnabled !== packet.trackingEnabled || neuralMeasurement !== packet.neuralMeasurement ||
             liveFrame?.calibrated !== packet.frame?.calibrated;
@@ -542,7 +549,7 @@
           get('live-cal-download').hidden = !packet.hasCalibration;
           get('live-cloud-source').hidden = !modelEnabled;
           const trackingTab = trackingEnabled && currentStage === 'measurement';
-          if (requestedView() === view && (revised || !sameView || (changed && !neuralStage() && !trackingTab)
+          if (requestedView() === view && (revised || !sameView || productChanged || (changed && !neuralStage() && !trackingTab)
               || (currentStage === 'measurement' && !trackingTab && !liveFrame?.stages.measurement))) drawLive();
           source('live-message', packet.message);
           const auto = packet.autoCalibration;

@@ -222,6 +222,7 @@ class TrackedMeasurement:
         self.flow = StereoFlow(detect_every)
         self.session = MeasurementSession()
         self.neural = neural
+        self.verified_since = None
 
     def target_roi(self, detection, image):
         x1, y1, x2, y2 = detection.box
@@ -238,6 +239,7 @@ class TrackedMeasurement:
             self.track.reset()
             self.flow.clear()
             self.session.clear()
+            self.verified_since = None
             self.scope = scope
         if self.detector is None:
             self.detector = YoloDetector(self.weights, ROOT / "stereo-calib/models/coco.names", self.target)
@@ -263,6 +265,10 @@ class TrackedMeasurement:
         readout, overlay, observation = self.session.measure(
             sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state),
             draw_roi=False, collect=not self.neural)
+        if not readout["accepted"]:
+            self.verified_since = None
+        elif self.verified_since is None or previous_id != self.track.id:
+            self.verified_since = sequence
         if readout["accepted"] and self.flow.detect_every > 1 and all(len(eye) == 1 for eye in observations):
             self.flow.remember(eyes, chosen, timestamp, gray=gray)
         else:
@@ -275,7 +281,7 @@ class TrackedMeasurement:
         height, width = eyes[0].shape[:2]
         tracking = dict(size=[width, height], images=[PreviewImage(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
                         boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source,
-                        appearance=self.track.appearance)
+                        appearance=self.track.appearance, verifiedSince=self.verified_since)
         result = dict(sequence=sequence, id=frame_id, revision=revision,
                       measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
                                        timeMs=round((perf_counter() - start) * 1000)))
@@ -425,19 +431,23 @@ class StereoPipeline:
             seq, frame_id, eyes, self.rig, specs, self.target, base, reason)
         return dict(**readout, overlay=PreviewImage(overlay, max_width=1920), reference=reference, method=method)
 
-    def calibration_view(self, eyes, detected):
-        height, width = eyes[0].shape[:2]
+    def calibration_matches(self, eyes):
         if eyes[0].shape != eyes[1].shape:
             raise ValueError("Left and right images must have identical dimensions")
-        calibrated = self.rig is not None and self.rig.left.size == (width, height)
-        rectified, after = None, None
+        return self.rig is not None and self.rig.left.size == eyes[0].shape[1::-1]
+
+    def rectify(self, eyes):
+        return [cv2.remap(image, *mapping, cv2.INTER_LINEAR) for image, mapping in zip(eyes, self.maps)]
+
+    def calibration_view(self, eyes, detected, rectified):
+        height, width = eyes[0].shape[:2]
+        after = None
         ids = sorted(detected[0].keys() & detected[1].keys())
 
         def pairs(corners):
             return [np.concatenate([corners[0][i], corners[1][i]]).round(2).tolist() for i in ids]
 
-        if calibrated:
-            rectified = [cv2.remap(image, *mapping, cv2.INTER_LINEAR) for image, mapping in zip(eyes, self.maps)]
+        if rectified is not None:
             after = []
             if ids:
                 cameras = (self.rig.left, self.rig.right)
@@ -447,10 +457,10 @@ class StereoPipeline:
                        for points, cam, key, proj in zip(detected, cameras, keys, (self.p1, self.p2))]
                 after = np.hstack(res).astype(float).round(2).tolist()
         return dict(size=[width, height], ids=ids, raw=[PreviewImage(im, max_width=960) for im in eyes], before=pairs(detected),
-                    rectified=[PreviewImage(im, max_width=960) for im in rectified] if calibrated else None, after=after,
-                    baselineMm=float(np.linalg.norm(self.rig.T) * 1000) if calibrated else None,
-                    rms=self.data.get("rms_stereo_reprojection_error") if calibrated else None,
-                    source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified
+                    rectified=[PreviewImage(im, max_width=960) for im in rectified] if rectified else None, after=after,
+                    baselineMm=float(np.linalg.norm(self.rig.T) * 1000) if rectified else None,
+                    rms=self.data.get("rms_stereo_reprojection_error") if rectified else None,
+                    source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对")
 
     def depth_and_cloud(self, rectified, sequence, *, neural_input=None, include_depth_view=True,
                         include_cloud=True, on_depth=None, target=None):

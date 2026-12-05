@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from live_pipeline import StereoPipeline, Simulation, make_board, cv2
 from live_server import Workbench
 from measurement_geometry import fit_rectangle, rectangle_points
-from neural_measurement import NeuralMeasurement, StereoObservation, rectify_outline, stereo_window
+from neural_measurement import NeuralMeasurement, StereoObservation, combine_measurements, rectify_outline, stereo_window
 
 
 class NeuralMeasurementTests(unittest.TestCase):
@@ -70,6 +70,15 @@ class NeuralMeasurementTests(unittest.TestCase):
         result = self.evaluate(session, depth, sequence=4, track=5)
         self.assertEqual(result["preciseCount"], 1)
         self.assertIsNone(result["precise"])
+
+    def test_multiframe_estimate_prefers_precise_fits_and_excludes_an_outlier(self):
+        values = [(280.05, 115.04, [.3, .3]), (279.95, 114.96, [.3, .3]),
+                  (280.92, 115.75, [1.4, 1.3]), (281., 115.85, [1.5, 1.4]),
+                  (294., 103., [.2, .2])]
+        frames = [dict(length=length, width=width, sigma=sigma) for length, width, sigma in values]
+        result = combine_measurements(frames)
+        self.assertEqual((result["frames"], result["excluded"]), (4, 1))
+        np.testing.assert_allclose([result["length"], result["width"]], [280, 115], atol=.15)
 
     def test_empty_target_quadrant_rejects_otherwise_dense_plane(self):
         p1, rig = self.pipeline.p1, self.pipeline.rig
@@ -158,7 +167,7 @@ class NeuralMeasurementTests(unittest.TestCase):
     def test_bad_crop_retries_identical_frame_with_full_model_and_then_uses_full(self):
         worker = Workbench(self.source, self.pipeline, None, 5)
         args = (1, "frame", self.pipeline.revision, self.pipeline.data, [])
-        fusion = (0, 4, self.pipeline.rig, self.observation)
+        fusion = (0, 4, 1, self.pipeline.rig, self.observation)
         z = self.depth(self.pipeline.p1)
         d = -1000 * self.pipeline.p2[0, 3] / z
         image = np.zeros((*z.shape, 3), np.uint8)
@@ -185,6 +194,13 @@ class NeuralMeasurementTests(unittest.TestCase):
             self.assertIsNotNone(frame["inference"])
             self.assertIsNotNone(frame["cloud"])
             self.assertIsNone(model.call_args.kwargs["target"])
+            self.assertEqual(frame["fused"]["preciseCount"], 3)
+            self.assertEqual(frame["fused"]["verifiedSince"], 1)
+            restarted = (0, 4, 5, self.pipeline.rig, self.observation)
+            frame, _ = worker.predict_depth(5, "reacquired", *args[2:], restarted, False)
+            self.assertEqual(frame["fused"]["trackId"], 4)
+            self.assertEqual(frame["fused"]["verifiedSince"], 5)
+            self.assertEqual(frame["fused"]["preciseCount"], 1)
 
     def test_workbench_feeds_same_tracked_frame_to_cpu_fusion_and_model_view(self):
         tracked = []
@@ -192,7 +208,7 @@ class NeuralMeasurementTests(unittest.TestCase):
         def fake_tracker(sequence, frame_id, revision, epoch, timestamp, eyes, rig, rectification, calibration):
             tracked.append((sequence, id(eyes)))
             packet = dict(sequence=sequence, revision=revision,
-                          measurement=dict(tracking={"id": 4}, length=None, width=None),
+                          measurement=dict(tracking={"id": 4, "verifiedSince": 1}, length=None, width=None),
                           _fusion=self.observation)
             return packet, None
 
@@ -236,10 +252,17 @@ class NeuralMeasurementTests(unittest.TestCase):
 
         worker = Workbench(self.source, self.pipeline, None, 5, tracker)
         args = (1, "frame", 1, 0, 0., [], self.pipeline.rig, None, self.pipeline.data)
-        frame = {"measurement": {"tracking": {"id": None}}, "_fusion": None}
+        frame = {"measurement": {"tracking": {"id": None, "verifiedSince": None}}, "_fusion": None}
+        confirmed = {"measurement": {"tracking": {"id": 4, "verifiedSince": 1}}, "_fusion": self.observation}
         with worker.lock:
             worker.offer_tracked_depth(frame, args)
             self.assertIsNone(worker.model.job)
+            worker.offer_tracked_depth(confirmed, args)
+            self.assertIsNotNone(worker.model.job)
+            generation = worker.model.generation
+            worker.offer_tracked_depth(frame, args)
+            self.assertIsNone(worker.model.job)
+            self.assertGreater(worker.model.generation, generation)
         worker.model_snapshot(-1, "inference")
         with worker.lock:
             worker.offer_tracked_depth(frame, args)

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from measurement_geometry import InvalidFrame, fit_rectangle, rectangle_points
+from measurement_geometry import InvalidFrame, dimension_inliers, fit_rectangle, rectangle_points
 
 
 @dataclass(frozen=True)
@@ -102,8 +102,28 @@ def neural_plane(depth_mm, projection, rotation, rig, observation):
         worstCoverage=float(np.min(support / expected)))
 
 
+def combine_measurements(frames):
+    """Use bounded inverse-variance weights on consistent model-fused observations."""
+    if len(frames) < 3:
+        return None
+    dimensions = np.array([[f["length"], f["width"]] for f in frames])
+    keep = dimension_inliers(dimensions / 1000)
+    if keep.sum() < 3:
+        return None
+    sigma = np.array([f["sigma"] if f["sigma"] is not None else (np.inf, np.inf) for f in frames])[keep]
+    weights = np.zeros_like(sigma, dtype=float)
+    valid = np.isfinite(sigma) & (sigma >= 0)
+    np.divide(1., np.maximum(sigma, .25)**2, out=weights, where=valid)
+    strongest = weights.max(axis=0)
+    # Keep any one observation from dominating the readout or an unknown
+    # variance from appearing more certain than a well-conditioned fit.
+    weights = np.maximum(weights, np.where(strongest > 0, strongest / 9, 1.))
+    length, width = sorted(np.average(dimensions[keep], axis=0, weights=weights), reverse=True)
+    return dict(length=float(length), width=float(width), frames=int(keep.sum()), excluded=int((~keep).sum()))
+
+
 class NeuralMeasurement:
-    """Keep fused results by calibration revision, measurement group and track ID."""
+    """Keep fused results within a single continuously verified target segment."""
 
     def __init__(self):
         self.scope = None
@@ -133,13 +153,12 @@ class NeuralMeasurement:
             except (InvalidFrame, np.linalg.LinAlgError, cv2.error) as exc:
                 result["reason"] = str(exc)
         if result["accepted"]:
-            self.accepted[frame_id] = {k: result[k] for k in ("seq", "accepted", "length", "width")}
+            self.accepted[frame_id] = {k: result[k] for k in ("seq", "accepted", "length", "width", "sigma")}
             self.accepted.move_to_end(frame_id)
             if len(self.accepted) > 8:
                 self.accepted.popitem(last=False)
         result["frames"] = list(self.accepted.values())
         result["preciseCount"] = len(self.accepted)
-        if result["accepted"] and len(self.accepted) >= 3:
-            length, width = np.median([[f["length"], f["width"]] for f in self.accepted.values()], axis=0)
-            result["precise"] = dict(length=float(length), width=float(width), frames=len(self.accepted), excluded=0)
+        if result["accepted"]:
+            result["precise"] = combine_measurements(result["frames"])
         return result

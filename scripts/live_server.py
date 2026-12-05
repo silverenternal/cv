@@ -19,6 +19,7 @@ from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 
 DOCS = ROOT / "docs"
 API_ERRORS = (ValueError, RuntimeError, OSError, ImportError, KeyError, TypeError, cv2.error)
+PREVIEW_VIEWS = ("calibration", "cloud")
 
 
 class LiveCamera:
@@ -141,6 +142,8 @@ class Workbench:
         self.version, self.sequence = 0, 0
         self.frame, self.message, self.paused = None, "", False
         self.neural_measurement = NeuralMeasurement() if pipeline.measurement_mode == "neural" else None
+        self.preview_until = {}
+        self.latest_pair = None
         self.model_preview_until = 0.
         self.latest_tracked_depth = None
         self.paused_preview_requested = False
@@ -178,6 +181,9 @@ class Workbench:
 
     def snapshot(self, since, view=None):
         with self.lock:
+            if self.neural_measurement and (view is None or view in PREVIEW_VIEWS):
+                for product in PREVIEW_VIEWS if view is None else (view,):
+                    self.preview_until[product] = monotonic() + 1.
             if self.version == since:
                 return None
             frame = self.frame
@@ -225,6 +231,7 @@ class Workbench:
     def use_calibration(self, data):
         with self.lock:
             self.latest_tracked_depth = None
+            self.latest_pair = None
             self.frame = None
             self.meshes.clear()
             for task in self.tasks:
@@ -289,6 +296,9 @@ class Workbench:
                     msg = ""
                 elif name == "capture":
                     sample = next((s for seq, *s in self.samples if seq == payload), None)
+                    if sample is None and self.frame and self.frame["sequence"] == payload and self.latest_pair:
+                        eyes, detected = self.latest_pair
+                        sample = (detected if detected is not None else self.pipeline.corners(eyes), eyes[0].shape[1::-1])
                     if sample is None:
                         raise ValueError("Frame has expired; capture the current frame")
                     self.pipeline.capture(*sample)
@@ -353,7 +363,10 @@ class Workbench:
                         if str(exc) != self.message:
                             self.message = str(exc)
                             self.frame = None
+                            self.latest_pair = None
                             self.version += 1
+            if self.neural_measurement:
+                self.refresh_previews()
             self.stop.wait(max(.015, self.interval - (monotonic() - tick)))
 
     def offer_tracked_depth(self, frame, args):
@@ -362,11 +375,15 @@ class Workbench:
         track = frame["measurement"]["tracking"]
         if self.model is None or rig is None:
             return
-        job = (sequence, frame_id, revision, calibration, eyes, (epoch, track["id"], rig, observation))
-        self.latest_tracked_depth = job
+        previous_observation = self.latest_tracked_depth[-1][-1] if self.latest_tracked_depth else None
+        job = (sequence, frame_id, revision, calibration, eyes,
+               (epoch, track["id"], track["verifiedSince"], rig, observation))
         preview = monotonic() < self.model_preview_until
         if observation is not None or preview:
             self.model.offer(*job, preview)
+        elif previous_observation is not None:
+            self.model.invalidate(clear=True)
+        self.latest_tracked_depth = job
 
     def predict_depth(self, sequence, frame_id, revision, calibration, eyes, fusion=None, preview=True):
         start = perf_counter()
@@ -374,8 +391,8 @@ class Workbench:
         options = {}
         cropped = False
         if fusion is not None:
-            epoch, target_id, rig, observation = fusion
-            scope = (revision, epoch, target_id)
+            epoch, target_id, verified_since, rig, observation = fusion
+            scope = (revision, epoch, verified_since, target_id)
             rotation = np.asarray(calibration["left_camera_rectification_transform"])
             prefer_full = scope == self.full_depth_scope and monotonic() < self.full_depth_until
             target = (rig, observation) if observation is not None and not preview and not prefer_full else None
@@ -385,6 +402,7 @@ class Workbench:
                 cropped = window is not None
                 fused = self.neural_measurement.evaluate(
                     sequence, frame_id, scope, rig, observation, depth, projection, rotation)
+                fused["verifiedSince"] = verified_since
                 fused["modelWindow"] = list(window[2:]) if cropped else None
 
             options = dict(on_depth=on_depth, include_depth_view=preview, include_cloud=preview, target=target)
@@ -399,19 +417,13 @@ class Workbench:
         return dict(sequence=sequence, id=frame_id, revision=revision, fused=fused,
                     timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud), mesh
 
-    def process(self, frame_id, eyes, spec):
-        start = perf_counter()
-        self.sequence += 1
-        seq = self.sequence
+    def render_previews(self, views, eyes, detected, calibrated, seq):
         pipeline = self.pipeline
-        detected = pipeline.corners(eyes)
-        self.samples.append((seq, detected, eyes[0].shape[1::-1]))
-        calibration, rectified = pipeline.calibration_view(eyes, detected)
-        stages = {"calibration": calibration}
-        submit_auto = self.auto.observe(detected, eyes, start)
-        errors = {}
-        mesh = None
-        if rectified is not None:
+        stages, errors, mesh = {}, {}, None
+        rectified = pipeline.rectify(eyes) if calibrated and views else None
+        if "calibration" in views:
+            stages["calibration"] = pipeline.calibration_view(eyes, detected, rectified)
+        if "cloud" in views and calibrated:
             try:
                 depth, stages["cloud"], mesh = pipeline.depth_and_cloud(
                     rectified, seq, include_depth_view=self.model is None)
@@ -419,6 +431,54 @@ class Workbench:
                     stages["inference"] = depth
             except API_ERRORS as exc:
                 errors.update(inference=str(exc), cloud=str(exc))
+        return stages, errors, mesh
+
+    def active_previews(self):
+        if self.neural_measurement is None:
+            return set(PREVIEW_VIEWS)
+        with self.lock:
+            now = monotonic()
+            return {view for view, until in self.preview_until.items() if until > now}
+
+    def refresh_previews(self):
+        # A tab can be requested after the camera stopped providing new pairs
+        # or while playback is paused. Render that panel on the same frozen pair.
+        frame = self.frame
+        if frame is None or self.latest_pair is None:
+            return
+        missing = self.active_previews() - frame["stages"].keys() - frame["errors"].keys()
+        if not missing:
+            return
+        eyes, detected = self.latest_pair
+        seq = frame["sequence"]
+        try:
+            if "calibration" in missing and detected is None:
+                detected = self.pipeline.corners(eyes)
+                self.latest_pair = (eyes, detected)
+                self.samples.append((seq, detected, eyes[0].shape[1::-1]))
+            stages, errors, mesh = self.render_previews(missing, eyes, detected, frame["calibrated"], seq)
+        except API_ERRORS as exc:
+            stages, errors, mesh = {}, dict.fromkeys(missing, str(exc)), None
+        with self.lock:
+            if mesh is not None and len(mesh[2]):
+                self.meshes.append((seq, mesh))
+            self.frame = dict(frame, stages={**frame["stages"], **stages}, errors={**frame["errors"], **errors})
+            self.version += 1
+
+    def process(self, frame_id, eyes, spec):
+        start = perf_counter()
+        self.sequence += 1
+        seq = self.sequence
+        pipeline = self.pipeline
+        calibrated = pipeline.calibration_matches(eyes)
+        views = self.active_previews()
+        detected = None
+        if "calibration" in views or self.auto.phase == "collecting":
+            detected = pipeline.corners(eyes)
+            self.samples.append((seq, detected, eyes[0].shape[1::-1]))
+        submit_auto = detected is not None and self.auto.observe(detected, eyes, start)
+        stages, errors, mesh = self.render_previews(views, eyes, detected, calibrated, seq)
+        if calibrated:
             if self.tracker is None:
                 try:
                     stages["measurement"] = pipeline.measure(seq, eyes, detected, spec, getattr(self.source, "base", Path()), frame_id)
@@ -427,9 +487,10 @@ class Workbench:
         else:
             errors = dict.fromkeys(("inference", "measurement", "cloud"),
                                    "需要与当前输入分辨率匹配的双目标定。")
-        next_frame = dict(sequence=seq, id=frame_id, revision=pipeline.revision, calibrated=rectified is not None,
+        next_frame = dict(sequence=seq, id=frame_id, revision=pipeline.revision, calibrated=calibrated,
                           timeMs=round((perf_counter() - start) * 1000), stages=stages, errors=errors)
         with self.lock:
+            self.latest_pair = (eyes, detected)
             if mesh is not None and len(mesh[2]):
                 self.meshes.append((seq, mesh))
             self.frame = next_frame
@@ -437,10 +498,10 @@ class Workbench:
             self.version += 1
             if submit_auto:
                 self.calibration_task.offer(tuple(self.auto.views), self.auto.size, self.auto.square_mm)
-            if self.model and rectified is not None and self.neural_measurement is None:
+            if self.model and calibrated and self.neural_measurement is None:
                 self.model.offer(seq, frame_id, pipeline.revision, pipeline.data, eyes)
             if self.tracker:
-                rig = pipeline.rig if rectified is not None else None
+                rig = pipeline.rig if calibrated else None
                 params = None
                 if rig:
                     data = pipeline.data

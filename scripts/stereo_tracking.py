@@ -174,6 +174,7 @@ class StereoTrack:
 
     def reset(self):
         self.id = self.last_seen = self.previous = None
+        self.disparity = None
         self.appearance = None
         self.anchor = None
 
@@ -209,7 +210,7 @@ class StereoTrack:
                     continue
                 score = .5 * (left[i].confidence + right[j].confidence) - .45 * dy / gate
                 score -= .25 * (1 - height_ratio) + .15 * (1 - width_ratio)
-                valid.append((score, i, j))
+                valid.append((score, i, j, disparity))
         return valid
 
     def update(self, observations, rig, rectification, now, *, images=None, detector_frame=True):
@@ -222,25 +223,28 @@ class StereoTrack:
         if not all(observations):
             return None, "lost" if self.id is not None else "waiting_target"
         candidates = self.candidates(observations, rig, rectification)
+        if not detector_frame and self.disparity is not None:
+            limit = max(3., .22 * self.disparity)
+            candidates = [item for item in candidates if abs(item[3] - self.disparity) <= limit]
         scores = {}
         textures = None
         if images is not None and candidates:
             left, right = [[box_texture(image, box) for box in eye] for image, eye in zip(images, observations)]
             textures = (left, right)
             verified = []
-            for score, i, j in candidates:
+            for score, i, j, disparity in candidates:
                 texture = texture_similarity(left[i], right[j])
                 if texture is not None and texture < .12:
                     continue
                 scores[i, j] = texture
-                verified.append((score + .55 * (texture or 0.), i, j))
+                verified.append((score + .55 * (texture or 0.), i, j, disparity))
             if not verified:
                 return None, "appearance_mismatch"
             candidates = verified
         if self.previous is not None:
             matched = []
             identity_mismatch = False
-            for score, i, j in candidates:
+            for score, i, j, disparity in candidates:
                 overlaps = [box_iou(old, eye[index].box)
                             for old, eye, index in zip(self.previous, observations, (i, j))]
                 if min(overlaps) >= .18:
@@ -252,7 +256,7 @@ class StereoTrack:
                         if all(value is not None and value < .16 for value in similarity):
                             identity_mismatch = True
                             continue
-                    matched.append((score + sum(overlaps), i, j))
+                    matched.append((score + sum(overlaps), i, j, disparity))
             if not matched and identity_mismatch:
                 return None, "identity_mismatch"
             candidates = matched
@@ -261,7 +265,7 @@ class StereoTrack:
             return None, "lost" if self.id is not None else "unpaired"
         if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < .10:
             return None, "ambiguous"
-        _, i, j = candidates[0]
+        _, i, j, self.disparity = candidates[0]
         self.appearance = scores.get((i, j))
         if textures is not None and detector_frame:
             new_anchor = (textures[0][i], textures[1][j])

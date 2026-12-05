@@ -79,6 +79,18 @@ class StereoTrackingTests(unittest.TestCase):
         tracker.reset()
         self.assertEqual(tracker.update(([left], [partial]), rig, self.transforms, 0.), (None, "unpaired"))
 
+    def test_abrupt_stereo_disparity_change_requires_a_yolo_frame(self):
+        tracker = StereoTrack()
+        left = Detection((400, 270, 528, 358), .87)
+        right = Detection((310, 270, 438, 358), .81)
+        shifted = Detection((275, 270, 403, 358), .81)
+        rig = self.pipeline.rig
+        self.assertEqual(tracker.update(([left], [right]), rig, self.transforms, 0.), ((0, 0), "tracking"))
+        self.assertEqual(tracker.update(([left], [shifted]), rig, self.transforms, .2, detector_frame=False),
+                         (None, "lost"))
+        self.assertEqual(tracker.update(([left], [shifted]), rig, self.transforms, .2), ((0, 0), "tracking"))
+        self.assertEqual(tracker.id, 1)
+
     def test_texture_resolves_same_row_distractor_and_rejects_wrong_pair(self):
         tracker = StereoTrack()
         left = Detection((400, 270, 528, 358), .87)
@@ -157,7 +169,11 @@ class StereoTrackingTests(unittest.TestCase):
         self.assertIsNone(lost["length"])
         self.assertIsNone(lost["precise"])
         self.assertEqual(lost["tracking"]["state"], "lost")
-        reset = submit(6, self.specs[-1], epoch=1)
+        self.assertIsNone(lost["tracking"]["verifiedSince"])
+        reacquired = submit(6, self.specs[-1])
+        self.assertEqual(reacquired["tracking"]["id"], 1)
+        self.assertEqual(reacquired["tracking"]["verifiedSince"], 6)
+        reset = submit(7, self.specs[-1], epoch=1)
         self.assertEqual(reset["tracking"]["id"], 2)
         self.assertEqual(reset["preciseCount"], 1)
         self.assertEqual(len(reset["frames"]), 1)

@@ -261,15 +261,20 @@ def shared_linearization(rig, pose, observed, confidence, edges):
     return np.r_[.5 * error, padded_error.ravel()], np.vstack((.5 * jac, padded_jac.reshape(-1, 8)))
 
 
+def dimension_inliers(dimensions):
+    """Select consistent pairs of dimensions measured in metres."""
+    center = np.median(dimensions, axis=0)
+    mad = np.median(np.abs(dimensions - center), axis=0)
+    limits = np.maximum(.0015, np.minimum(np.maximum(.03 * center, .003), 3.5 * 1.4826 * mad))
+    return (np.abs(dimensions - center) <= limits).all(axis=1)
+
+
 def refine_dimensions(rig, observations):
     """Fit shared dimensions and independent poses in the original image planes."""
     if len(observations) < 3:
         return None
     dimensions = np.array([pose[6:] for pose, *_ in observations])
-    center = np.median(dimensions, axis=0)
-    mad = np.median(np.abs(dimensions - center), axis=0)
-    limits = np.maximum(.0015, np.minimum(np.maximum(.03 * center, .003), 3.5 * 1.4826 * mad))
-    keep = (np.abs(dimensions - center) <= limits).all(axis=1)
+    keep = dimension_inliers(dimensions)
     selected = [item for item, valid in zip(observations, keep) if valid]
     if len(selected) < 3:
         return None
