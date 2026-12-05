@@ -28,7 +28,7 @@ jobs:
           architecture: x64
       - name: Build ZIP and SHA-256
         shell: bash
-        run: python scripts/build_windows_package.py "$PACKAGE_VERSION" --output dist
+        run: python scripts/build_windows_package.py "$PACKAGE_VERSION" --output dist --bash "$(cygpath -w "$BASH")"
       - name: Install CPU runtime from the extracted package
         run: |
           $name = "cv-$env:PACKAGE_VERSION-windows-x64-cpu"

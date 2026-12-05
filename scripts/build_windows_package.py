@@ -22,7 +22,7 @@ UPSTREAM = {
 }
 
 
-def build(version, output):
+def build(version, output, bash):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Use a version in the form v0.1.0")
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -34,7 +34,7 @@ def build(version, output):
         with ZipFile(BytesIO(tracked)) as archive:
             archive.extractall(staged)
         for component in UPSTREAM:
-            subprocess.run(["bash", "prepare.sh", component], cwd=staged, check=True)
+            subprocess.run([bash, "prepare.sh", component], cwd=staged, check=True)
 
         def add(archive, path, name):
             files = sorted(path.rglob("*")) if path.is_dir() else [path]
@@ -65,5 +65,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bash", default="bash")
     args = parser.parse_args()
-    build(args.version, args.output)
+    build(args.version, args.output, args.bash)
