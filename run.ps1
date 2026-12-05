@@ -17,6 +17,7 @@ param(
     [ValidateRange(1, 16)] [int]$CpuThreads = 2,
     [ValidateRange(1, 10)] [int]$Hz = 3,
     [string]$Yolo,
+    [string]$YoloInput,
     [ValidateRange(1, 6)] [int]$DetectEvery = 3,
     [ValidateSet('neural', 'yolo', 'board', 'manifest')] [string]$Measurement = 'neural',
     [string]$Target,
@@ -51,6 +52,7 @@ try {
                 '--measurement', $Measurement.ToLowerInvariant(), '--detect-every', "$DetectEvery")
             if ($UseCamera) { $callArgs += @('--camera', "$Camera") }
             if ($Target) { $callArgs += @('--target', $Target) }
+            if ($YoloInput) { $callArgs += @('--yolo-input', $YoloInput) }
             foreach ($parameter in @(
                 @{Flag='--pairs'; Value=$Pairs}, @{Flag='--manifest'; Value=$Manifest},
                 @{Flag='--calib'; Value=$Calib}, @{Flag='--las2'; Value=$Las2},

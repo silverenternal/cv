@@ -126,6 +126,11 @@ def combine_measurements(frames):
     return dict(length=float(length), width=float(width), frames=int(keep.sum()), excluded=int((~keep).sum()))
 
 
+def fusion_size_allowance(dimensions):
+    """Maximum size change allowed when adding model evidence to the stereo fit."""
+    return np.maximum(2., .025 * dimensions)
+
+
 class NeuralMeasurement:
     """Keep fused results within a single continuously verified target segment."""
 
@@ -133,12 +138,36 @@ class NeuralMeasurement:
         self.scope = None
         self.accepted = OrderedDict()
 
+    def size_conflicts(self, scope, dimensions, *, allowance=0.):
+        if scope != self.scope or len(self.accepted) < 3:
+            return False
+        history = np.array([[frame["length"], frame["width"]] for frame in self.accepted.values()])
+        reference = history[dimension_inliers(history / 1000)]
+        if len(reference) < 3:
+            return False
+        center = np.median(reference, axis=0)
+        scatter = 1.4826 * np.median(np.abs(reference - center), axis=0)
+        limit = np.maximum(np.maximum(3., .02 * center), 6 * scatter)
+        return bool(np.any(np.abs(dimensions - center) > limit + allowance))
+
+    def geometry_conflicts(self, scope, observation):
+        geometry = observation.geometry
+        measured = np.array([geometry["length_mm"], geometry["width_mm"]])
+        return self.size_conflicts(scope, measured, allowance=fusion_size_allowance(measured))
+
+    def readout(self, sequence, scope, reason):
+        return dict(seq=sequence, trackId=scope[-1], accepted=False, length=None, width=None,
+                    reason=reason, frames=list(self.accepted.values()), preciseCount=len(self.accepted), precise=None)
+
+    def reject_size_jump(self, sequence, scope):
+        return dict(self.readout(sequence, scope, "尺寸偏离本组已验证范围。请重新确认目标或开始新一组。"),
+                    sizeJump=True)
+
     def evaluate(self, sequence, frame_id, scope, rig, observation, depth, projection, rotation):
         if scope != self.scope:
             self.accepted.clear()
             self.scope = scope
-        result = dict(seq=sequence, trackId=scope[-1], accepted=False, length=None, width=None,
-                      reason="目标边缘还未通过双目检查。", frames=[], precise=None)
+        result = self.readout(sequence, scope, "目标边缘还未通过双目检查。")
         if observation is not None:
             try:
                 plane, quality = neural_plane(depth, projection, rotation, rig, observation)
@@ -148,9 +177,11 @@ class NeuralMeasurement:
                                     plane=plane)
                 before = np.array([old["length_mm"], old["width_mm"]])
                 after = np.array([new["length_mm"], new["width_mm"]])
-                if (not np.isfinite(after).all() or np.any(abs(after - before) > np.maximum(2., .025 * before))
+                if (not np.isfinite(after).all() or np.any(abs(after - before) > fusion_size_allowance(before))
                         or new["joint_reprojection_rms_px"] > 2. or new["worst_corner_error_px"] > 4.):
                     raise InvalidFrame("深度融合后尺寸或重投影残差超出质量门槛。")
+                if self.size_conflicts(scope, after):
+                    return self.reject_size_jump(sequence, scope)
                 result.update(accepted=True, reason=None, length=float(after[0]), width=float(after[1]),
                               rms=new["joint_reprojection_rms_px"], sigma=new["random_uncertainty_mm"],
                               edgeSamples=new["edge_samples"], **quality)

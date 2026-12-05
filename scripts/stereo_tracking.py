@@ -9,7 +9,7 @@ WEAK_CONFIDENCE = .32
 
 
 class YoloDetector:
-    def __init__(self, path, names_path, target):
+    def __init__(self, path, names_path, target, *, input_size=(640, 640)):
         from examples.yolo_stereo_distance import detect_onnx, load_coco_names
 
         if not path.is_file():
@@ -20,13 +20,20 @@ class YoloDetector:
         self.detect_onnx = detect_onnx
         self.category = names.index(target)
         self.target = target
+        self.input_size = input_size
         self.net = cv2.dnn.readNetFromONNX(np.fromfile(path, dtype=np.uint8))
         self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
         self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
 
     def detect(self, image):
+        try:
+            boxes = self.detect_onnx(self.net, image, input_size=self.input_size,
+                                     conf=WEAK_CONFIDENCE, category=self.category)
+        except cv2.error as exc:
+            width, height = self.input_size
+            raise ValueError(f"YOLO 无法处理 {width}×{height} 输入。请检查 ONNX 导出尺寸与 --yolo-input。{exc}") from exc
         detections = [Detection(tuple(map(int, box)), float(score))
-                      for *box, _, score in self.detect_onnx(self.net, image, conf=WEAK_CONFIDENCE, category=self.category)
+                      for *box, _, score in boxes
                       if box[2] - box[0] >= 8 and box[3] - box[1] >= 8]
         return sorted(detections, key=lambda d: d.confidence, reverse=True)[:12]
 

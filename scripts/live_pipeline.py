@@ -230,13 +230,14 @@ class TrackedMeasurement:
         "lost": "当前目标暂时丢失，等待重新匹配。",
     }
 
-    def __init__(self, weights, target, detect_every=3, *, neural=False):
+    def __init__(self, weights, target, detect_every=3, *, neural=False, yolo_input=(640, 640)):
         self.weights, self.target = weights, target
         self.detector = self.scope = None
         self.track = StereoTrack()
         self.flow = StereoFlow(detect_every)
         self.session = MeasurementSession()
         self.neural = neural
+        self.yolo_input = yolo_input
         self.verified_since = None
 
     def target_roi(self, detection, image):
@@ -257,7 +258,8 @@ class TrackedMeasurement:
             self.verified_since = None
             self.scope = scope
         if self.detector is None:
-            self.detector = YoloDetector(self.weights, ROOT / "stereo-calib/models/coco.names", self.target)
+            self.detector = YoloDetector(self.weights, ROOT / "stereo-calib/models/coco.names", self.target,
+                                         input_size=self.yolo_input)
         previous_id = self.track.id
         proposal = self.flow.predict(eyes, timestamp) if rig else None
         gray, pair, detection_source = None, None, "yolo"
@@ -302,7 +304,7 @@ class TrackedMeasurement:
         tracking = dict(size=[width, height], images=[PreviewImage(eye, max_width=960) for eye in eyes],
                         boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source,
                         appearance=self.track.appearance, verifiedSince=self.verified_since,
-                        outline=readout.pop("outline"))
+                        outline=readout.pop("outline"), detectorSize=list(self.yolo_input))
         result = dict(sequence=sequence, id=frame_id, revision=revision,
                       measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
                                        timeMs=round((perf_counter() - start) * 1000)))

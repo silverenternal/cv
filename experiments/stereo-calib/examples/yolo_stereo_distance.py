@@ -87,13 +87,16 @@ def detect_ultralytics(model, img: np.ndarray, conf: float = 0.4) -> list[tuple]
 
 def detect_onnx(net, img: np.ndarray, input_size=(640, 640),
                 conf: float = 0.4, nms: float = 0.5, *, category: int | None = None) -> list[tuple]:
-    """YOLOv8 ONNX 后端。输出形状 (1, 84, 8400) -> (8400, 84)。"""
+    """Letterbox to the exported (width, height), then decode a COCO YOLOv8 head."""
     h, w = img.shape[:2]
     scale = min(input_size[0] / w, input_size[1] / h)
     width, height = round(w * scale), round(h * scale)
     x_pad, y_pad = (input_size[0] - width) // 2, (input_size[1] - height) // 2
-    padded = np.full((input_size[1], input_size[0], 3), 114, dtype=np.uint8)
-    padded[y_pad:y_pad + height, x_pad:x_pad + width] = cv2.resize(img, (width, height))
+    resized = img if (width, height) == (w, h) else cv2.resize(img, (width, height))
+    padded = resized
+    if (width, height) != input_size:
+        padded = np.full((input_size[1], input_size[0], 3), 114, dtype=np.uint8)
+        padded[y_pad:y_pad + height, x_pad:x_pad + width] = resized
     blob = cv2.dnn.blobFromImage(padded, 1/255.0, input_size, swapRB=True, crop=False)
     net.setInput(blob)
     output = net.forward()

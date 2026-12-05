@@ -351,8 +351,10 @@
       const [width, height] = track.size;
       setText('track-id', track.id ? `${track.label} · #${track.id}` : track.label);
       const sourceName = {flow: '光流跟踪', yolo: 'YOLO 检测', yolo_stereo: 'YOLO 双目复核'}[track.source];
-      setText('track-frame', `#${d.seq} · ${sourceName} · ${d.timeMs} ms`);
-      const states = {tracking: d.accepted ? '测量通过' : d.pendingFusion ? '已追踪 · 等待深度' : '已追踪 · 尺寸未通过',
+      const detectorSize = track.source !== 'flow' && track.detectorSize ? ` ${track.detectorSize.join('×')}` : '';
+      setText('track-frame', `#${d.seq} · ${sourceName}${detectorSize} · ${d.timeMs} ms`);
+      const states = {tracking: d.accepted ? '测量通过' : d.sizeJump ? '尺寸偏离本组' :
+        d.pendingFusion ? '已追踪 · 等待深度' : '已追踪 · 尺寸未通过',
         waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',
         ambiguous: '候选有歧义', appearance_mismatch: '两目外观不一致',
         identity_mismatch: '目标身份待确认', lost: '目标暂时丢失'};
@@ -406,7 +408,7 @@
     setText('precise-size', precise ? number(precise.length) + ' × ' + number(precise.width) : '—');
     setText('precise-count', precise ?
       `多帧估计使用 ${precise.frames} 对图${precise.excluded ? `，排除 ${precise.excluded} 对离群观测` : ''}。` :
-      `已采集 ${d.preciseCount} 对通过帧，需要至少 3 对一致观测。`);
+      d.sizeJump ? '本帧未纳入多帧估计。' : `已采集 ${d.preciseCount} 对通过帧，需要至少 3 对一致观测。`);
     const series = get('measure-series');
     const chart = get('frame-chart');
     const samples = d.frames.filter(f => f.accepted);

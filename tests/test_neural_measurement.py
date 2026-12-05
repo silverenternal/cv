@@ -71,6 +71,62 @@ class NeuralMeasurementTests(unittest.TestCase):
         self.assertEqual(result["preciseCount"], 1)
         self.assertIsNone(result["precise"])
 
+    def test_size_jump_is_withheld_after_three_consistent_model_frames(self):
+        session = NeuralMeasurement()
+        projection, rig = self.pipeline.p1, self.pipeline.rig
+        depth = self.depth(projection)
+        for sequence in range(1, 4):
+            self.assertTrue(self.evaluate(session, depth, sequence)["accepted"])
+        scope = (1, 0, 4)
+        other_pose = self.pose.copy()
+        other_pose[6] += .008
+        left, right = rig.projections(rectangle_points(other_pose))
+        other = StereoObservation(left, right, fit_rectangle(rig, left, right))
+        # The allowed model correction could still reconcile this stereo fit.
+        self.assertFalse(session.geometry_conflicts(scope, other))
+        result = session.evaluate(4, "changed", scope, rig, other, depth, projection, self.rotation)
+        self.assertTrue(result["sizeJump"])
+        self.assertFalse(result["accepted"])
+        self.assertIsNone(result["length"])
+        self.assertEqual(result["preciseCount"], 3)
+        self.assertTrue(self.evaluate(session, depth, sequence=5)["accepted"])
+        restarted = session.evaluate(6, "new group", (1, 1, 4), rig, other, depth, projection, self.rotation)
+        self.assertTrue(restarted["accepted"], restarted)
+        self.assertAlmostEqual(restarted["length"], 288, places=4)
+
+    def test_impossible_stereo_size_jump_does_not_use_cpu_depth_forward(self):
+        worker = Workbench(self.source, self.pipeline, None, 5)
+        projection, rig = self.pipeline.p1, self.pipeline.rig
+        revision = self.pipeline.revision
+        depth = self.depth(projection)
+        scope = (revision, 0, 1, 4)
+        for seq in range(1, 4):
+            valid = worker.neural_measurement.evaluate(
+                seq, str(seq), scope, rig, self.observation, depth, projection, self.rotation)
+            self.assertTrue(valid["accepted"])
+        changed = self.pose.copy()
+        changed[6] += .024
+        left, right = rig.projections(rectangle_points(changed))
+        observation = StereoObservation(left, right, fit_rectangle(rig, left, right))
+        fusion = (0, 4, 1, rig, observation)
+        args = (4, "other target", revision, self.pipeline.data, [])
+        with patch.object(self.pipeline, "model_depth") as model:
+            frame, mesh = worker.predict_depth(*args, fusion, False)
+        model.assert_not_called()
+        self.assertTrue(frame["fused"]["sizeJump"])
+        self.assertEqual(frame["fused"]["verifiedSince"], 1)
+        self.assertIsNone(mesh)
+        projection_right = self.pipeline.p2
+        disparity = -1000 * projection_right[0, 3] / depth
+        image = np.zeros((*depth.shape, 3), np.uint8)
+        full = (image, disparity, projection, projection_right, 5., None)
+        with patch.object(self.pipeline, "model_depth", return_value=full) as model:
+            preview, _ = worker.predict_depth(*args, fusion, True)
+        model.assert_called_once()
+        self.assertTrue(preview["fused"]["sizeJump"])
+        self.assertIsNotNone(preview["inference"])
+        self.assertIsNotNone(preview["cloud"])
+
     def test_multiframe_estimate_prefers_precise_fits_and_excludes_an_outlier(self):
         values = [(280.05, 115.04, [.3, .3]), (279.95, 114.96, [.3, .3]),
                   (280.92, 115.75, [1.4, 1.3]), (281., 115.85, [1.5, 1.4]),

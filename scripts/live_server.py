@@ -424,9 +424,12 @@ class Workbench:
         fused = None
         options = {}
         cropped = False
+        depth = cloud = mesh = None
         if fusion is not None:
             epoch, target_id, verified_since, rig, observation = fusion
             scope = (revision, epoch, verified_since, target_id)
+            if not preview and observation is not None and self.neural_measurement.geometry_conflicts(scope, observation):
+                fused = self.neural_measurement.reject_size_jump(sequence, scope)
             rotation = np.asarray(calibration["left_camera_rectification_transform"])
             prefer_full = scope == self.full_depth_scope and monotonic() < self.full_depth_until
             target = (rig, observation) if observation is not None and not preview and not prefer_full else None
@@ -436,18 +439,20 @@ class Workbench:
                 cropped = window is not None
                 fused = self.neural_measurement.evaluate(
                     sequence, frame_id, scope, rig, observation, depth, projection, rotation)
-                fused["verifiedSince"] = verified_since
                 fused["modelWindow"] = list(window[2:]) if cropped else None
 
             options = dict(on_depth=on_depth, include_depth_view=preview, include_cloud=preview, target=target)
-        depth, cloud, mesh = self.pipeline.depth_and_cloud(
-            None, sequence, neural_input=(eyes, calibration, revision), **options)
-        if cropped and not fused["accepted"] and self.can_retry_depth(scope):
+        if fused is None:
+            depth, cloud, mesh = self.pipeline.depth_and_cloud(
+                None, sequence, neural_input=(eyes, calibration, revision), **options)
+        if cropped and not fused["accepted"] and not fused.get("sizeJump") and self.can_retry_depth(scope):
             options["target"] = None
             depth, cloud, mesh = self.pipeline.depth_and_cloud(
                 None, sequence, neural_input=(eyes, calibration, revision), **options)
             self.full_depth_scope, self.full_depth_until = scope, monotonic() + 3.
             fused["fullFrameRetry"] = True
+        if fused is not None:
+            fused["verifiedSince"] = verified_since
         return dict(sequence=sequence, id=frame_id, revision=revision, fused=fused,
                     timeMs=round((perf_counter() - start) * 1000), inference=depth, cloud=cloud), mesh
 
@@ -691,6 +696,16 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": str(exc)}, 400)
 
 
+def parse_yolo_input(value):
+    try:
+        width, height = (int(side) for side in value.lower().split("x"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("use WIDTHxHEIGHT, for example 640x384") from exc
+    if any(not 64 <= side <= 2048 or side % 32 for side in (width, height)):
+        raise argparse.ArgumentTypeError("YOLO input dimensions must be multiples of 32 between 64 and 2048")
+    return width, height
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -704,6 +719,8 @@ def main():
                         help="maximum LAS2-S input width, preserving aspect ratio (default: 480)")
     parser.add_argument("--cpu-threads", type=int, default=2, help="PyTorch intra-op threads for LAS2-S (default: 2)")
     parser.add_argument("--yolo", type=Path, help="replace the default stereo-calib/models/yolov8n.onnx weights")
+    parser.add_argument("--yolo-input", type=parse_yolo_input, default=(640, 640), metavar="WIDTHxHEIGHT",
+                        help="static YOLO ONNX input size (default: 640x640)")
     parser.add_argument("--detect-every", type=int, choices=range(1, 7), default=3, metavar="1–6",
                         help="maximum pairs between YOLO detections during stable tracking (default: 3)")
     parser.add_argument("--measurement", choices=("neural", "yolo", "board", "manifest"), default="neural",
@@ -747,7 +764,8 @@ def main():
             target = args.target or getattr(source, "target", "keyboard")
             pipeline = StereoPipeline(Path(temp), data, las2, target, las2_width=args.las2_width,
                                       cpu_threads=args.cpu_threads, measurement_mode=measurement)
-            tracking = (TrackedMeasurement(weights, target, args.detect_every, neural=measurement == "neural")
+            tracking = (TrackedMeasurement(weights, target, args.detect_every,
+                                           neural=measurement == "neural", yolo_input=args.yolo_input)
                         if measurement in ("neural", "yolo") else None)
             worker = server.workbench = Workbench(source, pipeline, args.save_calib, args.hz, tracking)
             worker.start()

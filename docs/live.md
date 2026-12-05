@@ -84,6 +84,22 @@ bash setup.sh --calib
 yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=False opset=12 device=cpu
 ```
 
+**16:9 输入的 CPU 配置。** 对 1280 × 720 的单目图，可导出静态 640 × 384 ONNX。真实图像在两种配置中均缩放到 640 × 360，余下部分用填充补齐。相比 640 × 640，总输入像素少 40%。导出函数的 `imgsz` 顺序是高、宽，工作台参数的顺序是宽、高。请用与导出模型一致的尺寸。实际速度和置信度变化需要在现场比较。[Ultralytics ONNX 导出参数](https://docs.ultralytics.com/modes/export/)
+
+```bash
+python -c "from ultralytics import YOLO; YOLO('yolov8n.pt').export(format='onnx', imgsz=(384, 640), batch=1, dynamic=False, nms=False, opset=12, device='cpu')"
+```
+
+将输出另存为 `stereo-calib/models/yolov8n-640x384.onnx`。在 Windows 用 `-Yolo` 和 `-YoloInput`，在 Linux 用 `--yolo` 和 `--yolo-input`。工作台会在 YOLO 检测帧旁显示使用的输入尺寸。普通方形 ONNX 默认使用 `640x640`。
+
+```powershell
+.\run.ps1 live -UseCamera -Camera 0 -Calib stereo-calib/runs/calib/calibration_results.json -Yolo stereo-calib/models/yolov8n-640x384.onnx -YoloInput 640x384
+```
+
+```bash
+.venv-stereo/bin/python scripts/live_server.py --camera /dev/video0 --calib stereo-calib/runs/calib/calibration_results.json --yolo stereo-calib/models/yolov8n-640x384.onnx --yolo-input 640x384
+```
+
 后端默认最多接收每秒三对图像。Windows 的 `-Hz` 和 Linux 的 `--hz` 可以提高到 10。YOLO 追踪和 LAS2-S 各保留一对待处理图像。默认只把边缘通过筛选的目标帧送去融合。默认测量模式在打开对应面板时计算双目校正预览和 SGBM 点云，自动标定采集期间也持续检测 ChArUco 角点。查看模型深度或 LAS2-S 网格时会更新全幅模型输出。实际帧率取决于 CPU 和模型分辨率。页面中的「暂停」可冻结当前帧，切换预览时会使用这对冻结的图像。更换标定会清除旧参数生成的模型结果。
 
 这次联调使用模拟检测输出验证追踪 ID、双目配对、遮挡处理、前端框与毫米读数。真实模型帧率和实物绝对精度需要用对应双目相机和量具实测。

@@ -1,4 +1,5 @@
 """Exercise the real local API without a camera, model, or accelerator."""
+import argparse
 from contextlib import contextmanager
 import json
 import os
@@ -18,7 +19,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from live_pipeline import PreviewImage, Simulation, StereoPipeline, encode_preview, cv2
-from live_server import Workbench
+from live_server import Workbench, parse_yolo_input
+from stereo_tracking import YoloDetector
 from examples.yolo_stereo_distance import detect_onnx
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
@@ -170,6 +172,43 @@ class LiveWorkbenchTests(unittest.TestCase):
         self.assertEqual(detect_onnx(net, image, category=66), [boxes[0]])
         self.assertEqual(detect_onnx(net, image, category=64), [boxes[1]])
         self.assertEqual(detect_onnx(net, image, category=67), [])
+
+    def test_rectangular_yolo_uses_less_padding_and_matches_square_box_coordinates(self):
+        class DetectorHead:
+            setPreferableBackend = Mock()
+            setPreferableTarget = Mock()
+
+            def setInput(self, blob):
+                self.blob = blob
+
+            def forward(self):
+                output = np.zeros((1, 84, 1), dtype=np.float32)
+                output[0, :4, 0] = [320, self.blob.shape[2] / 2, 320, 160]
+                output[0, 4 + 66, 0] = .9
+                return output
+
+        with tempfile.TemporaryDirectory() as temp:
+            weights = Path(temp) / "unused.onnx"
+            weights.touch()
+            names = ROOT / "stereo-calib/models/coco.names"
+            fake = DetectorHead()
+            frame = np.full((720, 1280, 3), 65, dtype=np.uint8)
+            square = detect_onnx(fake, frame, category=66)
+            original = fake.blob
+            with patch.object(cv2.dnn, "readNetFromONNX", return_value=fake):
+                detector = YoloDetector(weights, names, "keyboard", input_size=(640, 384))
+                rectangle = detector.detect(frame)
+            self.assertEqual(fake.blob.shape, (1, 3, 384, 640))
+            np.testing.assert_array_equal(fake.blob[:, :, 12:372], original[:, :, 140:500])
+            self.assertEqual(rectangle[0].box, (320, 200, 960, 520))
+            self.assertEqual(rectangle[0].box, square[0][:4])
+            fake.setPreferableTarget.assert_called_once_with(cv2.dnn.DNN_TARGET_CPU)
+
+    def test_yolo_input_requires_an_aligned_supported_pair(self):
+        self.assertEqual(parse_yolo_input("640X384"), (640, 384))
+        for value in ("640", "640x370", "32x32", "640x4096", "64x64x64"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                parse_yolo_input(value)
 
     def test_live_las2_budget_uses_cpu_and_keeps_metric_scale(self):
         with tempfile.TemporaryDirectory() as temp:
