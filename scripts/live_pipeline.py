@@ -310,6 +310,8 @@ class TrackedMeasurement:
                                        timeMs=round((perf_counter() - start) * 1000)))
         if self.neural:
             result["measurement"].update(length=None, width=None, sigma=None)
+            if observation is not None and detection_source != "yolo_stereo":
+                observation = observation.capture_scene(eyes, timestamp)
             result["_fusion"] = observation
         return result, None
 

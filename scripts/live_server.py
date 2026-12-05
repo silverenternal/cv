@@ -20,6 +20,7 @@ from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 DOCS = ROOT / "docs"
 API_ERRORS = (ValueError, RuntimeError, OSError, ImportError, KeyError, TypeError, cv2.error)
 PREVIEW_VIEWS = ("calibration", "cloud")
+STATIONARY_REFRESH_SECONDS = 1.
 
 
 class LiveCamera:
@@ -150,7 +151,8 @@ class Workbench:
         self.paused_preview_requested = False
         self.full_depth_scope = None
         self.full_depth_until = 0.
-        self.model = LatestTask(self.lock, self.stop, self.predict_depth) if pipeline.las2_path else None
+        self.clear_depth_reference()
+        self.model = LatestTask(self.lock, self.stop, self.predict_depth, self.publish_depth) if pipeline.las2_path else None
         self.tracker = LatestTask(self.lock, self.stop, tracker, self.publish_tracking) if tracker else None
         self.tasks = [task for task in (self.model, self.tracker) if task is not None]
         quality = (pipeline.data or {}).get("live_quality")
@@ -250,6 +252,7 @@ class Workbench:
     def use_calibration(self, data):
         with self.lock:
             self.latest_tracked_depth = None
+            self.clear_depth_reference()
             self.latest_pair = None
             self.frame = None
             self.meshes.clear()
@@ -344,6 +347,7 @@ class Workbench:
                             self.tracking_previews.clear()
                         if self.model and self.neural_measurement:
                             self.latest_tracked_depth = None
+                            self.clear_depth_reference()
                             self.model.invalidate(clear=True)
                         if self.frame:
                             stages = dict(self.frame["stages"])
@@ -390,6 +394,40 @@ class Workbench:
                 self.refresh_previews()
             self.stop.wait(max(.015, self.interval - (monotonic() - tick)))
 
+    def clear_depth_reference(self):
+        self.depth_reference = None
+        self.depth_reused = False
+        self.depth_after = 0
+
+    def matching_depth_reference(self, job):
+        _, _, revision, _, _, (epoch, target_id, verified_since, _, observation) = job
+        if observation is None or observation.scene is None or self.depth_reference is None:
+            return None
+        scope, reference_seq, reference = self.depth_reference
+        latest = observation.scene
+        if scope == (revision, epoch, verified_since, target_id) and latest.matches(reference):
+            return reference_seq, latest.timestamp - reference.timestamp
+        return None
+
+    def publish_depth(self, frame, args):
+        # Called under the workbench lock only for results still in this generation.
+        if self.neural_measurement is None:
+            return
+        fused = frame["fused"]
+        _, _, revision, _, _, (epoch, target_id, verified_since, _, observation), *_ = args
+        if (observation is not None and observation.scene is not None and fused and fused["precise"]
+                and fused["seq"] >= self.depth_after):
+            self.depth_reference = ((revision, epoch, verified_since, target_id), fused["seq"], observation.scene)
+            if self.model.job:
+                _, pending = self.model.job
+                matching = self.matching_depth_reference(pending[:-1]) if not pending[-1] else None
+                if matching and 0 <= matching[1] < STATIONARY_REFRESH_SECONDS:
+                    self.model.job = None
+                    self.depth_reused = True
+        else:
+            self.depth_reference = None
+            self.depth_reused = False
+
     def offer_tracked_depth(self, frame, args):
         sequence, frame_id, revision, epoch, _, eyes, rig, _, calibration = args
         observation = frame.pop("_fusion", None)
@@ -399,21 +437,36 @@ class Workbench:
         if rig is None:
             if self.latest_tracked_depth is not None:
                 self.latest_tracked_depth = None
+                self.clear_depth_reference()
                 self.model.invalidate(clear=True)
             return
         previous_observation = self.latest_tracked_depth[-1][-1] if self.latest_tracked_depth else None
         job = (sequence, frame_id, revision, calibration, eyes,
                (epoch, track["id"], track["verifiedSince"], rig, observation))
+        self.latest_tracked_depth = job
         preview = monotonic() < self.model_preview_until
+        matching = self.matching_depth_reference(job)
+        if matching and not preview and 0 <= matching[1] < STATIONARY_REFRESH_SECONDS:
+            self.depth_reused = True
+            self.model.job = None
+            track["depthReference"] = matching[0]
+            track["depthAfter"] = self.depth_after
+            return
+        if observation is None:
+            self.clear_depth_reference()
+        elif self.depth_reused and not matching:
+            self.depth_after = sequence
+            self.depth_reference = None
+            self.depth_reused = False
+        track["depthAfter"] = self.depth_after
         if observation is not None or preview:
             self.model.offer(*job, preview)
         elif previous_observation is not None:
             self.model.invalidate(clear=True)
-        self.latest_tracked_depth = job
 
-    def can_retry_depth(self, scope):
+    def can_retry_depth(self, scope, sequence):
         with self.lock:
-            if self.paused or self.stop.is_set() or self.latest_tracked_depth is None:
+            if self.paused or self.stop.is_set() or self.latest_tracked_depth is None or sequence < self.depth_after:
                 return False
             _, _, revision, _, _, fusion = self.latest_tracked_depth
             epoch, target_id, verified_since, _, observation = fusion
@@ -445,7 +498,7 @@ class Workbench:
         if fused is None:
             depth, cloud, mesh = self.pipeline.depth_and_cloud(
                 None, sequence, neural_input=(eyes, calibration, revision), **options)
-        if cropped and not fused["accepted"] and not fused.get("sizeJump") and self.can_retry_depth(scope):
+        if cropped and not fused["accepted"] and not fused.get("sizeJump") and self.can_retry_depth(scope, sequence):
             options["target"] = None
             depth, cloud, mesh = self.pipeline.depth_and_cloud(
                 None, sequence, neural_input=(eyes, calibration, revision), **options)

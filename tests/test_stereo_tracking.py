@@ -137,6 +137,8 @@ class StereoTrackingTests(unittest.TestCase):
         checked = submit(3, .3)
         self.assertIsNotNone(initial["_fusion"])
         self.assertIsNotNone(checked["_fusion"])
+        self.assertIsNotNone(initial["_fusion"].scene)
+        self.assertIsNone(checked["_fusion"].scene)
         self.assertEqual(checked["measurement"]["tracking"]["source"], "yolo_stereo")
         self.assertEqual(checked["measurement"]["tracking"]["boxes"][1][0]["confidence"], .41)
         self.assertEqual(checked["measurement"]["tracking"]["verifiedSince"], 2)

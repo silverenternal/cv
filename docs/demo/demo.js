@@ -397,7 +397,8 @@
     setText('measure-size-label', d.neural ? '深度融合长 × 宽' : '直接拟合的长 × 宽');
     const depthInput = d.modelWindow ? `目标窗口 ${d.modelWindow.join(' × ')} px` :
       d.fullFrameRetry ? '全幅复核' : '全幅输入';
-    const depthFrame = d.modelSequence < d.seq ? '最近通过复核' : '当前帧';
+    const depthFrame = d.staticDepth ? '静止目标 · 复用已验证深度' :
+      d.modelSequence < d.seq ? '最近通过复核' : '当前帧';
     source('measure-depth-check', d.neural && d.accepted ?
       `${depthFrame} · 模型帧 #${d.modelSequence} · ${depthInput} · ${d.modelTimeMs} ms · ${d.depthSamples} 点 · 最低分区覆盖 ${Math.round(100 * d.worstCoverage)}% · 平面离散 ${number(d.depthScatter)} mm` :
       d.pendingFusion ? '正在等待同一目标的 LAS2-S 深度。' : '');
@@ -531,14 +532,16 @@
         fresh.tracking.verifiedSince === data.tracking?.verifiedSince;
       if (tracking && neuralMeasurement) {
         const validTrack = data.tracking.state === 'tracking' && data.accepted && agrees;
+        const depthAfter = Math.max(data.tracking.depthAfter ?? 0, fresh?.tracking.depthAfter ?? 0);
         const fused = validTrack && matchingModel && modelFrame.fused?.trackId === data.tracking.id &&
           modelFrame.fused.verifiedSince === data.tracking.verifiedSince &&
-          modelFrame.sequence <= data.seq ? modelFrame.fused : null;
+          modelFrame.sequence >= depthAfter && modelFrame.sequence <= data.seq ? modelFrame.fused : null;
         payload = {...data, ...fused, seq: data.seq, neural: true, method: 'YOLOv8n + LAS2-S 深度融合',
           accepted: Boolean(fused?.accepted), length: fused?.length, width: fused?.width,
           sigma: fused?.sigma, rms: fused?.rms, precise: fused?.precise, frames: fused?.frames ?? [],
           edgeSamples: fused?.edgeSamples, preciseCount: fused?.preciseCount ?? 0,
           modelSequence: fused?.seq, modelTimeMs: modelFrame?.timeMs,
+          staticDepth: fused?.seq != null && data.tracking.depthReference === fused.seq,
           depthSamples: fused?.samples, depthScatter: fused?.scatterMm,
           pendingFusion: validTrack && !fused && !modelError,
           reason: (!agrees && fresh?.reason) || data.reason || modelError || fused?.reason};

@@ -45,6 +45,78 @@ class NeuralMeasurementTests(unittest.TestCase):
         return session.evaluate(sequence, str(sequence), (1, 0, track), self.pipeline.rig,
                                 self.observation, depth, self.pipeline.p1, self.rotation)
 
+    def test_stationary_comparison_checks_each_eye_and_rejects_geometry_or_exposure_change(self):
+        width, height = self.source.size
+        eyes = [np.full((height, width, 3), tone, np.uint8) for tone in (108, 96)]
+        reference = self.observation.capture_scene(eyes, 1.).scene
+        self.assertIsNotNone(reference)
+        similar = self.observation.capture_scene([eyes[0] + 1, eyes[1]], 1.1).scene
+        self.assertTrue(similar.matches(reference))
+        brighter = self.observation.capture_scene([eyes[0], eyes[1] + 5], 1.1).scene
+        self.assertFalse(brighter.matches(reference))
+        right = eyes[1].copy()
+        x, y = np.rint(self.observation.right.mean(axis=0)).astype(int)
+        right[y:y + 12, x:x + 12] = 170
+        changed = self.observation.capture_scene([eyes[0], right], 1.1).scene
+        self.assertFalse(changed.matches(reference))
+        displaced = StereoObservation(self.observation.left + [3, 0], self.observation.right,
+                                      self.observation.geometry)
+        self.assertFalse(displaced.capture_scene(eyes, 1.1).scene.matches(reference))
+
+    def test_stationary_target_reuses_real_depth_until_refresh_or_content_change(self):
+        worker = Workbench(self.source, self.pipeline, None, 8)
+        revision = self.pipeline.revision
+        rig = self.pipeline.rig
+        calibration = self.pipeline.data
+        w, h = self.source.size
+        eyes = [np.full((h, w, 3), tone, np.uint8) for tone in (105, 120)]
+        accepted_sequences = []
+
+        def submit(sequence, timestamp, pair, *, preview=False):
+            observation = self.observation.capture_scene(pair, timestamp)
+            tracking_frame = {"measurement": {"tracking": {"id": 4, "verifiedSince": 1}}, "_fusion": observation}
+            if preview:
+                worker.model_preview_until = float("inf")
+            args = (sequence, str(sequence), revision, 0, timestamp, pair, rig, None, calibration)
+            worker.offer_tracked_depth(tracking_frame, args)
+            return tracking_frame["measurement"]["tracking"]
+
+        def accept_pending():
+            args = worker.model.job[1]
+            worker.model.job = None
+            accepted_sequences.append(args[0])
+            frame = {"fused": {"seq": args[0], "precise": {"frames": 3} if len(accepted_sequences) >= 3 else None}}
+            worker.publish_depth(frame, args)
+
+        with worker.lock:
+            for ix in range(24):
+                seq = ix + 1
+                track = submit(seq, 10. + ix / 8, eyes)
+                if worker.model.job:
+                    accept_pending()
+                else:
+                    self.assertEqual(track["depthReference"], accepted_sequences[-1])
+            self.assertEqual(accepted_sequences, [1, 2, 3, 11, 19])
+            submit(25, 13.25, eyes)
+            running = worker.model.job[1]
+            submit(26, 13.375, eyes)
+            self.assertEqual(worker.model.job[1][0], 26)
+            worker.publish_depth({"fused": {"seq": 25, "precise": {"frames": 3}}}, running)
+            self.assertIsNone(worker.model.job)
+            changed = [eyes[0], eyes[1] + 9]
+            after_change = submit(27, 13.5, changed)
+            self.assertEqual(after_change["depthAfter"], 27)
+            self.assertNotIn("depthReference", after_change)
+            self.assertIsNotNone(worker.model.job)
+            accept_pending()
+            fresh = submit(28, 13.625, changed)
+            self.assertEqual(fresh["depthReference"], 27)
+            self.assertEqual(fresh["depthAfter"], 27)
+            self.assertIsNone(worker.model.job)
+            submit(29, 13.75, changed, preview=True)
+            self.assertIsNotNone(worker.model.job)
+            self.assertTrue(worker.model.job[1][-1])
+
     def test_neural_depth_changes_fused_fit_and_wrong_plane_is_rejected(self):
         clean = self.evaluate(NeuralMeasurement(), self.depth(self.pipeline.p1))
         shifted = self.evaluate(NeuralMeasurement(), self.depth(self.pipeline.p1, 4.))

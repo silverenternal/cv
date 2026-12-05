@@ -13,6 +13,55 @@ class StereoObservation:
     left: np.ndarray
     right: np.ndarray
     geometry: dict
+    scene: "DepthScene | None" = None
+
+    def capture_scene(self, eyes, timestamp):
+        scene = DepthScene.capture(eyes, self, timestamp)
+        return StereoObservation(self.left, self.right, self.geometry, scene)
+
+
+@dataclass(frozen=True)
+class DepthScene:
+    """Small raw-image samples used to detect a stable measured target."""
+
+    timestamp: float
+    corners: np.ndarray
+    patches: tuple
+    dimensions: np.ndarray
+    sigma: np.ndarray | None
+
+    @classmethod
+    def capture(cls, eyes, observation, timestamp):
+        corners = np.stack((observation.left, observation.right))
+        patches = []
+        grid = np.float32([[0, 0], [47, 0], [47, 31], [0, 31]])
+        for eye, outline in zip(eyes, corners):
+            center = outline.mean(axis=0)
+            padded = center + 1.12 * (outline - center)
+            if np.any(padded < 0) or np.any(padded >= np.asarray(eye.shape[1::-1]) - 1):
+                return None
+            transform = cv2.getPerspectiveTransform(padded.astype(np.float32), grid)
+            patches.append(cv2.warpPerspective(eye, transform, (48, 32), flags=cv2.INTER_LINEAR))
+        geometry = observation.geometry
+        dimensions = np.array([geometry["length_mm"], geometry["width_mm"]])
+        sigma = geometry.get("corner_sigma_px")
+        return cls(timestamp, corners, tuple(patches), dimensions, np.asarray(sigma) if sigma is not None else None)
+
+    def matches(self, reference):
+        if np.max(np.linalg.norm(self.corners - reference.corners, axis=-1)) > 1.25:
+            return False
+        if np.any(np.abs(self.dimensions - reference.dimensions) > np.maximum(.65, .005 * reference.dimensions)):
+            return False
+        if self.sigma is not None and reference.sigma is not None:
+            if np.any(np.abs(self.sigma - reference.sigma) > .35):
+                return False
+        for current, old in zip(self.patches, reference.patches):
+            difference = cv2.absdiff(current, old)
+            # A local block check catches changes that average away over the target.
+            blocks = difference.reshape(4, 8, 6, 8, 3).mean(axis=(1, 3, 4))
+            if blocks.mean() > 1.5 or blocks.max() > 3.:
+                return False
+        return True
 
 
 def rectify_outline(points, camera, rotation, projection):
