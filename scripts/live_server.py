@@ -11,7 +11,8 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic, perf_counter
 from urllib.parse import parse_qs, urlsplit
 
-from live_pipeline import ROOT, ImagePairs, Simulation, StereoPipeline, TrackedMeasurement, cv2, make_board, np, read_json
+from live_pipeline import (ROOT, ImagePairs, Simulation, StereoPipeline, TrackedMeasurement,
+                           cv2, encode_preview, make_board, np, read_json)
 from auto_calibration import AutoCalibration, CalibrationQualityError, solve_validated
 from stereo_calib.camera import DEFAULT_DEVICE, video_capture
 
@@ -419,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def json(self, payload, status=200):
-        self.send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+        self.send(json.dumps(payload, ensure_ascii=False, allow_nan=False, default=encode_preview).encode("utf-8"),
                   "application/json; charset=utf-8", status)
 
     def do_GET(self):

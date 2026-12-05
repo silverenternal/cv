@@ -17,13 +17,24 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from live_pipeline import Simulation, StereoPipeline
+from live_pipeline import PreviewImage, Simulation, StereoPipeline, encode_preview, cv2
 from live_server import Workbench
 from examples.yolo_stereo_distance import detect_onnx
 from stereo_calib.utils.load_calibration import load_stereo_calibration
 
 
 class LiveWorkbenchTests(unittest.TestCase):
+    def test_preview_encodes_once_and_only_when_selected(self):
+        image = np.zeros((160, 240, 3), dtype=np.uint8)
+        preview = PreviewImage(image, max_width=120)
+        with patch.object(cv2, "imencode", wraps=cv2.imencode) as encode:
+            self.assertEqual(encode.call_count, 0)
+            self.assertTrue(json.dumps({"image": preview}, default=encode_preview).startswith('{"image": "data:image/jpeg;'))
+            self.assertEqual(encode.call_count, 1)
+            json.dumps(preview, default=encode_preview)
+            self.assertEqual(encode.call_count, 1)
+            self.assertEqual(encode.call_args.args[1].shape[:2], (80, 120))
+
     @contextmanager
     def launch(self, *options):
         env = dict(os.environ, OPENCV_OPENCL_RUNTIME="disabled", PYTHONUTF8="1")

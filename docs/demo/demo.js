@@ -354,7 +354,8 @@
       setText('track-frame', `#${d.seq} · ${sourceName} · ${d.timeMs} ms`);
       const states = {tracking: d.accepted ? '测量通过' : '已追踪 · 尺寸未通过',
         waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',
-        ambiguous: '候选有歧义', appearance_mismatch: '两目外观不一致', lost: '目标暂时丢失'};
+        ambiguous: '候选有歧义', appearance_mismatch: '两目外观不一致',
+        identity_mismatch: '目标身份待确认', lost: '目标暂时丢失'};
       setText('track-state', states[track.state]);
       source('track-appearance', Number.isFinite(track.appearance) ? `纹理一致性 ${number(track.appearance)}` : '');
       get('tracker-status').dataset.state = d.accepted ? 'accepted' : track.state;
@@ -435,7 +436,8 @@
     }
     listen(series, 'change', draw);
     draw();
-    source('measure-source', `${d.method} · 最近 ${d.frames.length} 帧中 ${samples.length} 帧通过`);
+    const edges = d.edgeSamples ? ` · 本帧用 ${d.edgeSamples} 个边缘采样点` : '';
+    source('measure-source', `${d.method}${edges} · 最近 ${d.frames.length} 帧中 ${samples.length} 帧通过`);
     source('live-measure-quality', d.reason ? '拒绝原因 · ' + d.reason : '');
   }
 

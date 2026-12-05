@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import numpy as np
 
-from live_pipeline import StereoPipeline, TrackedMeasurement, cv2, load_image
+from live_pipeline import StereoPipeline, TrackedMeasurement, cv2, encode_preview, load_image
 from measurement import read_json
 from measurement_demo import create_demo
 from stereo_tracking import Detection, StereoTrack
@@ -89,6 +89,29 @@ class StereoTrackingTests(unittest.TestCase):
         self.assertEqual(tracker.update(([left], [decoy]), rig, self.transforms, .3,
                                         images=(left_image, right_image)), (None, "appearance_mismatch"))
 
+    def test_target_with_new_appearance_cannot_inherit_id_or_measurement_history(self):
+        tracker = StereoTrack()
+        boxes = [Detection((400, 270, 528, 358), .91), Detection((310, 270, 438, 358), .91)]
+        horizontal = np.broadcast_to(np.where(np.arange(88)[:, None] % 20 < 10, 190, 45), (88, 128))
+        vertical = np.broadcast_to(np.where(np.arange(128) % 26 < 13, 190, 45), (88, 128))
+
+        def images(pattern):
+            pair = [np.zeros((640, 960, 3), np.uint8) for _ in boxes]
+            for eye, detection in zip(pair, boxes):
+                x1, y1, x2, y2 = detection.box
+                eye[y1:y2, x1:x2] = pattern[:, :, None]
+            return pair
+
+        observations = ([boxes[0]], [boxes[1]])
+        args = (observations, self.pipeline.rig, self.transforms)
+        self.assertEqual(tracker.update(*args, 0., images=images(horizontal)), ((0, 0), "tracking"))
+        self.assertEqual(tracker.update(*args, .2, images=images(vertical), detector_frame=False),
+                         (None, "identity_mismatch"))
+        self.assertEqual(tracker.update(*args, .4, images=images(vertical)), (None, "identity_mismatch"))
+        self.assertEqual(tracker.id, 1)
+        self.assertEqual(tracker.update(*args, 1.1, images=images(vertical)), ((0, 0), "tracking"))
+        self.assertEqual(tracker.id, 2)
+
     def test_model_boxes_feed_original_pixel_geometry_and_reset_on_target_change(self):
         class SavedDetector:
             def __init__(self):
@@ -116,7 +139,7 @@ class StereoTrackingTests(unittest.TestCase):
         self.assertAlmostEqual(current["precise"]["length"], 280, delta=.75)
         self.assertAlmostEqual(current["precise"]["width"], 115, delta=.75)
         self.assertTrue(all(boxes[0]["tracked"] for boxes in current["tracking"]["boxes"]))
-        self.assertTrue(all(img.startswith("data:image/jpeg;") for img in current["tracking"]["images"]))
+        self.assertTrue(all(encode_preview(img).startswith("data:image/jpeg;") for img in current["tracking"]["images"]))
         lost = submit(5, self.specs[-1], lost=True)
         self.assertFalse(lost["accepted"])
         self.assertIsNone(lost["length"])

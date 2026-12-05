@@ -175,6 +175,7 @@ class StereoTrack:
     def reset(self):
         self.id = self.last_seen = self.previous = None
         self.appearance = None
+        self.anchor = None
 
     @staticmethod
     def box_geometry(detections, camera, rotation, projection):
@@ -207,7 +208,7 @@ class StereoTrack:
                 valid.append((score, i, j))
         return valid
 
-    def update(self, observations, rig, rectification, now, *, images=None):
+    def update(self, observations, rig, rectification, now, *, images=None, detector_frame=True):
         # Expire a lost association before considering a new object.
         if self.last_seen is not None and now - self.last_seen > 1.0:
             self.reset()
@@ -218,8 +219,10 @@ class StereoTrack:
             return None, "lost" if self.id is not None else "waiting_target"
         candidates = self.candidates(observations, rig, rectification)
         scores = {}
+        textures = None
         if images is not None and candidates:
             left, right = [[box_texture(image, box) for box in eye] for image, eye in zip(images, observations)]
+            textures = (left, right)
             verified = []
             for score, i, j in candidates:
                 texture = texture_similarity(left[i], right[j])
@@ -232,11 +235,22 @@ class StereoTrack:
             candidates = verified
         if self.previous is not None:
             matched = []
+            identity_mismatch = False
             for score, i, j in candidates:
                 overlaps = [box_iou(old, eye[index].box)
                             for old, eye, index in zip(self.previous, observations, (i, j))]
                 if min(overlaps) >= .18:
+                    if self.anchor is not None and textures is not None:
+                        similarity = [texture_similarity(old, eye[index])
+                                      for old, eye, index in zip(self.anchor, textures, (i, j))]
+                        # Wait for a new track rather than assigning the current ID
+                        # to a different object occupying nearly the same boxes.
+                        if all(value is not None and value < .16 for value in similarity):
+                            identity_mismatch = True
+                            continue
                     matched.append((score + sum(overlaps), i, j))
+            if not matched and identity_mismatch:
+                return None, "identity_mismatch"
             candidates = matched
         candidates.sort(reverse=True)
         if not candidates:
@@ -245,6 +259,10 @@ class StereoTrack:
             return None, "ambiguous"
         _, i, j = candidates[0]
         self.appearance = scores.get((i, j))
+        if textures is not None and detector_frame:
+            new_anchor = (textures[0][i], textures[1][j])
+            if all(texture is not None for texture in new_anchor):
+                self.anchor = new_anchor
         self.previous = (observations[0][i].box, observations[1][j].box)
         self.last_seen = now
         if self.id is None:

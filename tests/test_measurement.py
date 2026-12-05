@@ -15,7 +15,8 @@ import numpy as np
 from measurement import choose_fit, read_json, run, select_box
 from measurement_demo import create_demo
 from measurement_geometry import (InvalidFrame, StereoRig, dimension_observation,
-                                  fit_rectangle, rectangle_linearization, rectangle_points, refine_dimensions)
+                                  edge_linearization, fit_rectangle, rectangle_linearization, rectangle_points,
+                                  refine_dimensions)
 
 
 class StereoMeasurementTests(unittest.TestCase):
@@ -81,6 +82,41 @@ class StereoMeasurementTests(unittest.TestCase):
                 fit = fit_rectangle(self.rig, *views, sigma_px=uncertainty)
                 values.append(np.abs(np.array([fit["length_mm"], fit["width_mm"]]) - [280, 115]))
         self.assertTrue(np.all(np.mean(weighted, axis=0) < np.mean(unweighted, axis=0) * .8))
+
+    def test_dense_subpixel_edges_improve_dimensions_under_noisy_corners(self):
+        baseline, refined = [], []
+        for seed in range(16):
+            rng = np.random.default_rng(seed + 420)
+            pose = np.r_[rng.uniform(-.25, .25, 3), [.02, .035, .86], [.28, .115]]
+            xyz = rectangle_points(pose)
+            raw = self.rig.projections(xyz) + rng.normal(0, .65, (2, 4, 2))
+            t = np.linspace(.15, .85, 12)
+            edge_points = (xyz[:, None, :] * (1 - t[None, :, None]) +
+                           np.roll(xyz, -1, axis=0)[:, None, :] * t[None, :, None])
+            samples = self.rig.projections(edge_points.reshape(-1, 3)).reshape(2, 4, 12, 2)
+            samples += rng.normal(0, .2, samples.shape)
+            samples[:, 1, 3, 1] += 2.5  # a misplaced sample on each long edge
+            edge_rays = [[cam.rays(points) for points in eye]
+                         for cam, eye in zip((self.rig.left, self.rig.right), samples)]
+            old = fit_rectangle(self.rig, *raw)
+            new = fit_rectangle(self.rig, *raw, edge_rays=edge_rays, initial_pose=old["rectangle_pose_left_m"])
+            for values, report in ((baseline, old), (refined, new)):
+                values.append(np.abs(np.array([report["length_mm"], report["width_mm"]]) - [280, 115]))
+            self.assertEqual(new["edge_samples"], 96)
+        self.assertTrue(np.all(np.mean(refined, axis=0) < np.mean(baseline, axis=0) * .65),
+                        (np.mean(baseline, axis=0), np.mean(refined, axis=0)))
+
+    def test_edge_derivatives_match_finite_differences(self):
+        pose = np.array([.27, .18, -.3, .015, .04, .9, .28, .115])
+        rng = np.random.default_rng(88)
+        samples = rng.uniform(-.2, .2, (2, 4, 12, 2))
+        _, jacobian = edge_linearization(self.rig, pose, samples)
+        finite = np.column_stack([
+            (edge_linearization(self.rig, pose + step, samples)[0] -
+             edge_linearization(self.rig, pose - step, samples)[0]) / 2e-6
+            for step in np.eye(8) * 1e-6
+        ])
+        np.testing.assert_allclose(jacobian, finite, atol=5e-7)
 
     def test_uncertain_correspondence_and_far_object_rejected(self):
         xyz = rectangle_points(np.array([.18, .12, .02, .02, .03, .85, .28, .115]))

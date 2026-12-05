@@ -6,6 +6,7 @@ import os
 import sys
 from collections import deque
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 
 os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
@@ -32,15 +33,34 @@ def load_image(path):
     return image
 
 
-def jpeg(image, max_width=None):
-    height, width = image.shape[:2]
-    if max_width is not None and width > max_width:
-        image = cv2.resize(image, (max_width, max(1, round(max_width * height / width))),
-                           interpolation=cv2.INTER_AREA)
-    ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 77])
-    if not ok:
-        raise ValueError("JPEG encoding failed")
-    return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+class PreviewImage:
+    """Encode a published image only when a reader requests its panel."""
+
+    def __init__(self, image, max_width=None):
+        self.image, self.max_width = image, max_width
+        self.encoded = None
+        self.lock = Lock()
+
+    def encode(self):
+        with self.lock:
+            if self.encoded is None:
+                height, width = self.image.shape[:2]
+                image = self.image
+                if self.max_width is not None and width > self.max_width:
+                    size = self.max_width, max(1, round(self.max_width * height / width))
+                    image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+                ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 77])
+                if not ok:
+                    raise ValueError("JPEG encoding failed")
+                self.encoded = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+                self.image = None
+        return self.encoded
+
+
+def encode_preview(value):
+    if isinstance(value, PreviewImage):
+        return value.encode()
+    raise TypeError(f"Unexpected live response type: {type(value).__name__}")
 
 
 class Simulation:
@@ -118,7 +138,7 @@ def map_visual(values):
     scaled[valid] = (np.clip((values[valid] - lo) / max(hi - lo, 1e-6), 0, 1) * 255).astype(np.uint8)
     color = cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)
     color[~valid] = 0
-    return jpeg(color), [float(lo), float(hi)]
+    return PreviewImage(color), [float(lo), float(hi)]
 
 
 def make_depth_view(left, disp, depth, model, latency_ms):
@@ -127,7 +147,7 @@ def make_depth_view(left, disp, depth, model, latency_ms):
     x = ((np.arange(gw) + .5) * width / gw).astype(int)
     y = ((np.arange(gh) + .5) * height / gh).astype(int)
     grid = dict(width=gw, height=gh)
-    ranges, images = {}, {"left": jpeg(left)}
+    ranges, images = {}, {"left": PreviewImage(left)}
     for name, array in (("disparity", disp), ("depth", depth)):
         images[name], ranges[name + "Range"] = map_visual(array)
         grid[name] = [round(float(v), 3) if np.isfinite(v) and v > 0 else None
@@ -163,6 +183,7 @@ class MeasurementSession:
         entry = dict(seq=sequence, accepted=accepted, reason=reason,
                      rms=result["joint_reprojection_rms_px"] if result else None,
                      sigma=result["random_uncertainty_mm"] if accepted else None,
+                     edgeSamples=result.get("edge_samples", 0) if accepted else 0,
                      length=result["length_mm"] if accepted else None,
                      width=result["width_mm"] if accepted else None)
         self.frames.append(entry)
@@ -187,6 +208,7 @@ class TrackedMeasurement:
         "unpaired": "左右目检测框未通过极线或深度范围检查。",
         "ambiguous": "存在多个相近候选，移动或隔离待测物后继续。",
         "appearance_mismatch": "两目候选的纹理不一致，暂不输出尺寸。",
+        "identity_mismatch": "当前框内外观与上次 YOLO 检测不同，等待重新确认目标。",
         "lost": "当前目标暂时丢失，等待重新匹配。",
     }
 
@@ -220,7 +242,8 @@ class TrackedMeasurement:
         gray, pair, detection_source = None, None, "yolo"
         if proposal:
             observations, gray = proposal
-            pair, state = self.track.update(observations, rig, rectification, timestamp, images=eyes)
+            pair, state = self.track.update(observations, rig, rectification, timestamp, images=eyes,
+                                            detector_frame=False)
             if pair is not None:
                 detection_source = "flow"
         if pair is None:
@@ -245,7 +268,7 @@ class TrackedMeasurement:
         boxes = [[dict(xyxy=d.box, confidence=d.confidence, tracked=pair is not None and pair[side] == index)
                   for index, d in enumerate(eye)] for side, eye in enumerate(observations)]
         height, width = eyes[0].shape[:2]
-        tracking = dict(size=[width, height], images=[jpeg(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
+        tracking = dict(size=[width, height], images=[PreviewImage(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
                         boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source,
                         appearance=self.track.appearance)
         result = dict(sequence=sequence, id=frame_id, revision=revision,
@@ -378,7 +401,7 @@ class StereoPipeline:
             reason = "两目均需看见板面角点 11、18、58、51。"
         readout, overlay = self.measurements.measure(
             seq, frame_id, eyes, self.rig, specs, self.target, base, reason)
-        return dict(**readout, overlay=jpeg(overlay, max_width=1920), reference=reference, method=method)
+        return dict(**readout, overlay=PreviewImage(overlay, max_width=1920), reference=reference, method=method)
 
     def calibration_view(self, eyes, detected):
         height, width = eyes[0].shape[:2]
@@ -401,8 +424,8 @@ class StereoPipeline:
                                            R=np.asarray(self.data[key]), P=proj).reshape(-1, 2)
                        for points, cam, key, proj in zip(detected, cameras, keys, (self.p1, self.p2))]
                 after = np.hstack(res).astype(float).round(2).tolist()
-        return dict(size=[width, height], ids=ids, raw=[jpeg(im, max_width=960) for im in eyes], before=pairs(detected),
-                    rectified=[jpeg(im, max_width=960) for im in rectified] if calibrated else None, after=after,
+        return dict(size=[width, height], ids=ids, raw=[PreviewImage(im, max_width=960) for im in eyes], before=pairs(detected),
+                    rectified=[PreviewImage(im, max_width=960) for im in rectified] if calibrated else None, after=after,
                     baselineMm=float(np.linalg.norm(self.rig.T) * 1000) if calibrated else None,
                     rms=self.data.get("rms_stereo_reprojection_error") if calibrated else None,
                     source=f"当前帧 · {len(ids)} 个公共角点 · 已采集 {len(self.views)} 对"), rectified

@@ -59,6 +59,7 @@ class View:
     box: np.ndarray | None
     manual: bool
     sigma: list | None
+    edges: list | None
 
 
 def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
@@ -85,10 +86,11 @@ def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
         box = select_box(items, target_class, min_confidence, camera)
     manual = "corners_px" in spec
     sigma = None
+    edges = None
     if manual:
         corners = check_corners(spec["corners_px"], camera)
     elif box is not None and gray is not None:
-        outline, sigma = roi_outline(image, box, camera, include_sigma=True)
+        outline, sigma, edges = roi_outline(image, box, camera, include_sigma=True)
         corners = check_corners(outline, camera)
     else:
         raise InvalidFrame("supply corners_px, or an image and saved detections")
@@ -96,7 +98,7 @@ def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
         raise InvalidFrame("object corners extend beyond detection ROI")
     if gray is None:
         gray = np.full((h, w), 35, np.uint8)
-    return View(corners, gray, box, manual, sigma)
+    return View(corners, gray, box, manual, sigma, edges)
 
 
 class RejectedFit(InvalidFrame):
@@ -140,7 +142,27 @@ def choose_fit(rig, left, right, ordered, limit, *, sigma_px=None):
 
 def fit_views(rig, views, limit):
     sigma = [v.sigma if v.sigma is not None else [.4] * 4 for v in views] if any(v.sigma for v in views) else None
-    return choose_fit(rig, *(v.corners for v in views), all(v.manual for v in views), limit, sigma_px=sigma)
+    result, right = choose_fit(rig, *(v.corners for v in views), all(v.manual for v in views), limit, sigma_px=sigma)
+    if not all(v.edges for v in views):
+        return result, right
+
+    left = views[0].corners
+    edge_rays = []
+    for view, matched in zip(views, (left, right)):
+        order = np.argmin(np.linalg.norm(matched[:, None] - view.corners[None, :], axis=-1), axis=1)
+        edge_rays.append([view.edges[a if b == (a + 1) % 4 else b] for a, b in zip(order, np.roll(order, -1))])
+    try:
+        refined = fit_rectangle(rig, left, right, sigma_px=result["corner_sigma_px"],
+                                edge_rays=edge_rays, initial_pose=result["rectangle_pose_left_m"])
+    except (InvalidFrame, np.linalg.LinAlgError, cv2.error):
+        return result, right
+    before = np.array([result["length_mm"], result["width_mm"]])
+    after = np.array([refined["length_mm"], refined["width_mm"]])
+    if (np.isfinite(after).all() and np.all(np.abs(after - before) <= .03 * before)
+            and refined["joint_reprojection_rms_px"] <= limit and refined["worst_corner_error_px"] <= 2 * limit):
+        refined["_edge_rays"] = edge_rays
+        return refined, right
+    return result, right
 
 
 def measurement_overlay(views, corners, result, accepted, *, draw_roi=True):
@@ -208,6 +230,7 @@ def run(calibration, manifest_file, folder, max_rms=2., min_confidence=.50):
             write_overlay(folder / overlay, views, (left, right), result, accepted)
             if accepted:
                 observations.append(dimension_observation(result, left, right))
+            result.pop("_edge_rays", None)
             entry.update(result, accepted=accepted, overlay=overlay)
         except (ValueError, KeyError, TypeError, FileNotFoundError, cv2.error) as exc:
             entry["reason"] = str(exc)

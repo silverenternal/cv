@@ -83,7 +83,7 @@ def rectangle_points(params):
     return (RECTANGLE * [*params[6:8], 1]) @ rot.T + params[3:6]
 
 
-def rectangle_linearization(rig, pose, observed):
+def rectangle_xyz_jacobian(pose):
     rotation, derivative = cv2.Rodrigues(pose[:3])
     local = RECTANGLE * [*pose[6:8], 1.]
     xyz = local @ rotation.T + pose[3:6]
@@ -91,13 +91,47 @@ def rectangle_linearization(rig, pose, observed):
     xyz_jac[:, :, :3] = np.einsum("nj,kij->nik", local, derivative.reshape(3, 3, 3))
     xyz_jac[:, :, 3:6] = np.eye(3)
     xyz_jac[:, :, 6:8] = RECTANGLE[:, None, :2] * rotation[:, :2]
+    return xyz, xyz_jac
+
+
+def rectangle_linearization(rig, pose, observed):
+    xyz, xyz_jac = rectangle_xyz_jacobian(pose)
     left, left_jac = rig.left.project_with_jacobian(xyz)
     right, right_jac = rig.right.project_with_jacobian(xyz @ rig.R.T + rig.T)
     jacobian = np.concatenate((left_jac @ xyz_jac, right_jac @ rig.R @ xyz_jac)).reshape(16, 8)
     return (np.stack((left, right)) - observed).reshape(16), jacobian
 
 
-def fit_rectangle(rig, left, right, *, sigma_px=None):
+def edge_linearization(rig, pose, edge_rays):
+    """Distances from undistorted edge samples to projected rectangle sides."""
+    xyz, jac_xyz = rectangle_xyz_jacobian(pose)
+    eye_geometry = ((xyz, jac_xyz), (xyz @ rig.R.T + rig.T, rig.R @ jac_xyz))
+    errors, jacobians = [], []
+    rotation90 = np.array([[0., -1.], [1., 0.]])
+    for cam, (points, jac), samples in zip((rig.left, rig.right), eye_geometry, edge_rays):
+        z = points[:, 2:3]
+        rays = points[:, :2] / z
+        ray_jac = (jac[:, :2] - rays[:, :, None] * jac[:, 2:3]) / z[:, :, None]
+        focal = np.sqrt(cam.K[0, 0] * cam.K[1, 1])
+        for i, support in enumerate(samples):
+            j = (i + 1) % 4
+            direction = rays[j] - rays[i]
+            length = max(1e-10, np.linalg.norm(direction))
+            tangent = direction / length
+            normal = rotation90 @ tangent
+            d_normal = (rotation90 - np.outer(normal, tangent)) @ (ray_jac[j] - ray_jac[i]) / length
+            relative = support - rays[i]
+            errors.append((relative @ normal) * focal)
+            jacobians.append((relative @ d_normal - normal @ ray_jac[i]) * focal)
+    return np.concatenate(errors), np.concatenate(jacobians)
+
+
+def huber_loss(errors):
+    distance = np.abs(errors)
+    return np.where(distance <= 1, .5 * distance ** 2, distance - .5).sum()
+
+
+def fit_rectangle(rig, left, right, *, sigma_px=None, edge_rays=None, initial_pose=None):
     """Fit one rectangle to both distorted images using damped least squares."""
     xyz, angles = rig.triangulate(left, right)
     edge = (np.roll(xyz, -1, axis=0) - xyz)
@@ -111,28 +145,42 @@ def fit_rectangle(rig, left, right, *, sigma_px=None):
     rotation = np.column_stack((U, np.cross(normal, U), normal))
     pose = np.r_[cv2.Rodrigues(rotation)[0].ravel(), xyz.mean(axis=0),
                  sides[::2].mean(), sides[1::2].mean()]
+    if initial_pose is not None:
+        pose = np.asarray(initial_pose, dtype=float)
     observed = np.stack((left, right))
     confidence = corner_confidence(sigma_px)
 
-    def residual(p):
-        return (rig.projections(rectangle_points(p)) - observed).ravel() * confidence
-
     def linearize(p):
         error, jac = rectangle_linearization(rig, p, observed)
-        return error * confidence, jac * confidence[:, None]
+        error, jac = error * confidence, jac * confidence[:, None]
+        if edge_rays is None:
+            return error, jac
+        edge_error, edge_jac = edge_linearization(rig, p, edge_rays)
+        return np.r_[.5 * error, edge_error], np.vstack((.5 * jac, edge_jac))
 
     damping = 1e-3
     errors, jac = linearize(pose)
-    for _ in range(35):
-        H = jac.T @ jac
-        delta = np.linalg.solve(H + damping * np.diag(np.maximum(np.diag(H), 1)), -(jac.T @ errors))
+    for _ in range(12 if edge_rays is not None else 35):
+        weights = np.sqrt(1. / np.maximum(1., np.abs(errors))) if edge_rays is not None else np.ones_like(errors)
+        weighted_jac = jac * weights[:, None]
+        H = weighted_jac.T @ weighted_jac
+        delta = np.linalg.solve(H + damping * np.diag(np.maximum(np.diag(H), 1)),
+                                -(weighted_jac.T @ (errors * weights)))
         trial = pose + delta
-        if min(trial[6:]) > 0 and np.linalg.norm(residual(trial)) < np.linalg.norm(errors):
+        if min(trial[6:]) <= 0:
+            damping *= 5
+            continue
+        if edge_rays is None:
+            trial_errors = (rig.projections(rectangle_points(trial)) - observed).ravel() * confidence
+        else:
+            trial_errors, trial_jac = linearize(trial)
+        loss = huber_loss if edge_rays is not None else np.linalg.norm
+        if loss(trial_errors) < loss(errors):
             pose = trial
             damping = max(damping / 3, 1e-9)
             if np.linalg.norm(delta) < 1e-8:
                 break
-            errors, jac = linearize(pose)
+            errors, jac = linearize(pose) if edge_rays is None else (trial_errors, trial_jac)
         else:
             damping *= 5
             if damping > 1e9:
@@ -147,7 +195,7 @@ def fit_rectangle(rig, left, right, *, sigma_px=None):
     _, singular, axes = np.linalg.svd(final_jac, full_matrices=False)
     uncertainty = None
     if singular[-1] > singular[0] * 1e-9:
-        pixel_noise = max(.15, float(np.sqrt(np.sum(weighted_errors ** 2) / 8)))
+        pixel_noise = max(.15, float(np.sqrt(np.sum(weighted_errors ** 2) / (len(weighted_errors) - 8))))
         variances = ((axes[:, 6:] / singular[:, None]) ** 2).sum(axis=0)
         order = np.argsort(-pose[6:])
         uncertainty = (1000 * pixel_noise * np.sqrt(variances[order])).tolist()
@@ -162,6 +210,7 @@ def fit_rectangle(rig, left, right, *, sigma_px=None):
         "projected_corners_px": pix.tolist(),
         "rectangle_pose_left_m": pose.tolist(),
         "corner_sigma_px": None if sigma_px is None else np.asarray(sigma_px).tolist(),
+        "edge_samples": 0 if edge_rays is None else sum(len(s) for eye in edge_rays for s in eye),
     }
 
 
@@ -176,6 +225,7 @@ def dimension_observation(result, left, right):
     pose = np.asarray(result["rectangle_pose_left_m"], dtype=float)
     observed = np.stack((left, right))
     sigma = result.get("corner_sigma_px")
+    edges = result.get("_edge_rays")
     if pose[6] < pose[7]:
         rotate_quarter_turn = np.array([[0., -1, 0], [1, 0, 0], [0, 0, 1]])
         rotation = cv2.Rodrigues(pose[:3])[0] @ rotate_quarter_turn
@@ -184,14 +234,29 @@ def dimension_observation(result, left, right):
         observed = np.roll(observed, -1, axis=1)
         if sigma is not None:
             sigma = np.roll(sigma, -1, axis=1)
-    return pose, observed, corner_confidence(sigma)
+        if edges is not None:
+            edges = [eye[1:] + eye[:1] for eye in edges]
+    return pose, observed, corner_confidence(sigma), edges
+
+
+def shared_linearization(rig, pose, observed, confidence, edges):
+    error, jac = rectangle_linearization(rig, pose, observed)
+    error, jac = error * confidence, jac * confidence[:, None]
+    if edges is None:
+        return error, jac
+    e, j = edge_linearization(rig, pose, edges)
+    padded_error = np.zeros((len(e), 2))
+    padded_jac = np.zeros((len(e), 2, 8))
+    padded_error[:, 0] = e
+    padded_jac[:, 0] = j
+    return np.r_[.5 * error, padded_error.ravel()], np.vstack((.5 * jac, padded_jac.reshape(-1, 8)))
 
 
 def refine_dimensions(rig, observations):
     """Fit shared dimensions and independent poses in the original image planes."""
     if len(observations) < 3:
         return None
-    dimensions = np.array([pose[6:] for pose, _, _ in observations])
+    dimensions = np.array([pose[6:] for pose, *_ in observations])
     center = np.median(dimensions, axis=0)
     mad = np.median(np.abs(dimensions - center), axis=0)
     limits = np.maximum(.0015, np.minimum(np.maximum(.03 * center, .003), 3.5 * 1.4826 * mad))
@@ -200,8 +265,8 @@ def refine_dimensions(rig, observations):
     if len(selected) < 3:
         return None
     sizes = np.median(dimensions[keep], axis=0)
-    poses = np.array([pose[:6] for pose, _, _ in selected])
-    views = [(pixels, confidence) for _, pixels, confidence in selected]
+    poses = np.array([pose[:6] for pose, *_ in selected])
+    views = [item[1:] for item in selected]
     damping = 1e-4
 
     def loss(residuals):
@@ -213,10 +278,8 @@ def refine_dimensions(rig, observations):
         gradient = np.zeros(2)
         local_steps = []
         current_loss = 0.
-        for pose, (observed, confidence) in zip(poses, views):
-            errors, jac = rectangle_linearization(rig, np.r_[pose, sizes], observed)
-            errors = errors * confidence
-            jac = jac * confidence[:, None]
+        for pose, view in zip(poses, views):
+            errors, jac = shared_linearization(rig, np.r_[pose, sizes], *view)
             current_loss += loss(errors)
             distance = np.linalg.norm(errors.reshape(-1, 2), axis=1)
             weight = np.repeat(np.sqrt(1. / np.maximum(1., distance)), 2)
@@ -235,12 +298,15 @@ def refine_dimensions(rig, observations):
         next_sizes = sizes + delta
         next_poses = poses + np.array([offset - response @ delta for offset, response in local_steps])
         trial_loss = 0.
-        for pose, (observed, confidence) in zip(next_poses, views):
+        for pose, (observed, confidence, edges) in zip(next_poses, views):
             xyz = rectangle_points(np.r_[pose, next_sizes])
             if min(xyz[:, 2].min(), (xyz @ rig.R.T + rig.T)[:, 2].min()) <= 0:
                 trial_loss = np.inf
                 break
-            trial_loss += loss((rig.projections(xyz) - observed).ravel() * confidence)
+            if edges is None:
+                trial_loss += loss((rig.projections(xyz) - observed).ravel() * confidence)
+            else:
+                trial_loss += loss(shared_linearization(rig, np.r_[pose, next_sizes], observed, confidence, edges)[0])
         if min(next_sizes) > 0 and trial_loss <= current_loss:
             poses, sizes = next_poses, next_sizes
             damping = max(damping / 4, 1e-9)
@@ -314,7 +380,7 @@ def roi_outline(image, box, camera, *, include_sigma=False):
             raise InvalidFrame("multiple plausible object contours")
     if cv2.contourArea(poly.astype(np.float32), oriented=True) < 0:
         poly = poly[::-1]
-    lines, line_support = [], []
+    lines, line_support, edge_rays = [], [], []
     for start, end in zip(poly, np.roll(poly, -1, axis=0)):
         vec = end - start
         side = np.linalg.norm(vec)
@@ -345,6 +411,10 @@ def roi_outline(image, box, camera, *, include_sigma=False):
             noise = 1.4826 * np.median(np.abs(residuals - np.median(residuals)))
             sample_axis = rays @ [vx, vy]
             line_support.append((max(.15, noise), np.mean(sample_axis), max(1e-7, np.std(sample_axis)), vx, vy))
+            # A fixed budget with uniform along-edge coverage keeps the solve bounded.
+            ordered = np.argsort(sample_axis)
+            indexes = np.linspace(0, len(ordered) - 1, min(12, len(ordered))).round().astype(int)
+            edge_rays.append(rays[ordered[indexes]])
     vertices, sigma = [], []
     for i, (a, b) in enumerate(zip(np.roll(lines, 1, axis=0), lines)):
         hit = np.cross(a, b)
@@ -359,4 +429,4 @@ def roi_outline(image, box, camera, *, include_sigma=False):
                 errors.append(noise * np.sqrt(1 + .2 * leverage**2))
             sigma.append(float(np.clip(np.hypot(*errors) / abs(hit[2]), .18, 2.5)))
     projected = camera.project(np.asarray(vertices, dtype=float))
-    return (projected, sigma) if include_sigma else projected
+    return (projected, sigma, edge_rays) if include_sigma else projected
