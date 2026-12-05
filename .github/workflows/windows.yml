@@ -39,6 +39,25 @@ jobs:
           .\run.ps1 measure -Manifest samples/board/observations.json -Calib samples/keyboard/calibration_results.json -OutDir runs/board-check
           .\.venv-windows\Scripts\python.exe -m unittest discover -s tests -p 'test_*.py'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify the native live launcher
+        run: |
+          $server = Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File run.ps1 live -Port 8765' -PassThru
+          try {
+            $frame = $null
+            foreach ($attempt in 1..40) {
+              try {
+                $packet = Invoke-RestMethod http://127.0.0.1:8765/api/frame -TimeoutSec 2
+                $frame = $packet.frame
+                if ($frame) { break }
+              } catch { }
+              Start-Sleep -Milliseconds 400
+            }
+            if (-not ($frame.stages.calibration -and $frame.stages.cloud -and $frame.stages.inference -and $frame.stages.measurement)) {
+              throw 'Native live launcher did not publish all four stages.'
+            }
+          } finally {
+            if (-not $server.HasExited) { taskkill /PID $server.Id /T /F | Out-Null }
+          }
       - name: Explicit CPU inference
         if: ${{ inputs.run_inference }}
         run: |

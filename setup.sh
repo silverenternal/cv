@@ -6,15 +6,16 @@ VENV_DIR="${STEREO_VENV:-$REPO_DIR/.venv-stereo}"
 VPY="$VENV_DIR/bin/python"
 mode=${1:---calib}
 usage() {
-    echo "Usage: bash setup.sh [--calib | --verify | --torch | --fsdeps | all]"
+    echo "Usage: bash setup.sh [--calib | --verify | --torch-cpu | --torch | --fsdeps | all]"
     echo "Default: install CPU calibration packages. --verify checks the existing environment."
-    echo "--torch installs ROCm wheels. --fsdeps installs optional FoundationStereo packages."
+    echo "--torch-cpu installs CPU LAS2-S dependencies. --torch installs ROCm wheels."
+    echo "--fsdeps installs optional FoundationStereo packages."
 }
 die() { echo "$*" >&2; exit 1; }
 
 case "$mode" in
     -h|--help) usage; exit 0 ;;
-    --calib|--verify|--torch|--fsdeps|all) ;;
+    --calib|--verify|--torch-cpu|--torch|--fsdeps|all) ;;
     *) usage >&2; exit 2 ;;
 esac
 
@@ -57,6 +58,10 @@ fi
 if [[ $mode == --torch || $mode == all ]]; then
     "${install[@]}" 'torch==2.10.0+rocm7.0' 'torchvision==0.25.0+rocm7.0' \
         'torchaudio==2.10.0+rocm7.0' --index-url https://download.pytorch.org/whl/rocm7.0
+fi
+if [[ $mode == --torch-cpu ]]; then
+    "${install[@]}" 'torch==2.10.0+cpu' 'torchvision==0.25.0+cpu' --index-url https://download.pytorch.org/whl/cpu
+    "${install[@]}" 'timm==1.0.30' huggingface-hub
 fi
 if [[ $mode == --fsdeps || $mode == all ]]; then
     "${install[@]}" scikit-image omegaconf imgaug Ninja timm albumentations scipy joblib \

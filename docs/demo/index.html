@@ -20,6 +20,11 @@
   </div>
 </header>
 <main class="wrap">
+  <section id="live-controls" class="panel live-controls" aria-label="实时工作台控制" hidden>
+    <div class="toolbar"><h2 id="live-source">实时工作台</h2><button id="live-pause" type="button">暂停</button></div>
+    <div class="controls"><span id="live-frame" class="mono">正在连接后台…</span><a href="index.html">查看归档</a></div>
+    <p id="live-message" role="status" hidden></p>
+  </section>
   <nav aria-label="实验环节">
     <div class="stages" role="tablist" aria-label="选择实验环节">
       <button id="tab-calibration" role="tab" aria-selected="true" aria-controls="calibration">双目标定</button>
@@ -36,6 +41,13 @@
     <p class="lead">对比校正前后的同名角点，水平虚线标出左目角点所在的图像行。</p>
     <div class="layout">
       <div class="panel">
+        <div id="live-calibration" class="controls" hidden>
+          <button data-live-action="capture" disabled>采集当前帧</button>
+          <button data-live-action="solve" disabled>求解并应用标定</button>
+          <button data-live-action="clear">清空样本</button>
+          <span id="live-samples"></span>
+          <a id="live-cal-download" href="/api/calibration" download="calibration_results.json" hidden>下载标定</a>
+        </div>
         <div class="toolbar"><h3>同步图像对</h3><fieldset class="seg"><legend class="sr">校正状态</legend><label><input type="radio" name="calib-mode" value="raw">校正前</label><label><input type="radio" name="calib-mode" value="rectified" checked>校正后</label></fieldset></div>
         <div class="pair dark">
           <figure><div class="image-plane"><img id="cal-left" alt="左目中的标定板"><svg id="cal-mark-left" class="overlay" aria-hidden="true"></svg></div><figcaption>左目 <small>L</small></figcaption></figure>
@@ -72,7 +84,7 @@
 
   <section id="inference" role="tabpanel" aria-labelledby="tab-inference" hidden>
     <h2>同一处像素的视差与深度</h2>
-    <p class="lead">在已保存的模型输出中选取采样位置，查看像素视差与对应的毫米深度。</p>
+    <p class="lead" id="inference-lead">在已保存的模型输出中选取采样位置，查看像素视差与对应的毫米深度。</p>
     <div class="layout">
       <div class="panel">
         <div class="toolbar"><h3 id="model-name">模型输出</h3><fieldset class="seg"><legend class="sr">输出图层</legend><label><input type="radio" name="map-mode" value="disparity">视差图</label><label><input type="radio" name="map-mode" value="depth" checked>深度图</label></fieldset></div>
@@ -92,8 +104,8 @@
   </section>
 
   <section id="measurement" role="tabpanel" aria-labelledby="tab-measurement" hidden>
-    <h2>键盘边界、尺寸与九帧重复性</h2>
-    <p class="lead">沿外壳的直边拟合矩形，观察同组采集的逐帧变化，以及采用参照长边后发生的尺度变化。</p>
+    <h2 id="measure-title">键盘边界、尺寸与九帧重复性</h2>
+    <p class="lead" id="measure-lead">沿外壳的直边拟合矩形，观察同组采集的逐帧变化，以及采用参照长边后发生的尺度变化。</p>
     <div class="layout">
       <div class="panel">
         <div class="toolbar"><h3>双目边缘拟合</h3><a href="../双目相机测量苹果键盘长宽-实验报告.docx">实验报告 ↗</a></div>
@@ -102,12 +114,19 @@
         <div class="chart"><svg id="frame-chart" viewBox="0 0 620 154" role="img" aria-label="各帧尺寸折线，数值单位为毫米"></svg></div>
         <div class="controls"><label for="measure-frame">读取帧</label><select id="measure-frame"></select><output class="mono" id="frame-result"></output></div>
         <p class="source" id="measure-source"></p>
+        <p id="live-measure-quality" class="source" hidden></p>
       </div>
-      <aside class="panel readout"><h3>中位图与重复性</h3><dl>
+      <aside class="panel readout"><h3 id="measure-readout-title">中位图与重复性</h3><dl>
         <div class="metric"><dt>直接拟合的长 × 宽</dt><dd class="compact"><output id="measure-size">—</output> <small>mm</small></dd></div>
         <div><dt>边缘拟合 RMS</dt><dd><output id="measure-rms">—</output> <small>px</small></dd></div>
         <div><dt>所选统计量的帧间样本标准差</dt><dd><output id="measure-sd">—</output> <small>mm</small></dd></div>
-      </dl><p id="scale-note"></p><p>帧间离散程度描述重复性。绝对误差需要独立量具测得相同边界。</p><a href="../measurement.md">离线几何测量与质量检查 ↗</a></aside>
+      </dl>
+      <fieldset id="live-reference" hidden><legend>参照尺寸（mm）</legend>
+        <label for="reference-length">长边</label><input id="reference-length" type="number" min="0" step="any">
+        <label for="reference-width">短边</label><input id="reference-width" type="number" min="0" step="any">
+        <p id="reference-error"></p>
+      </fieldset>
+      <p id="scale-note"></p><p>帧间离散程度描述重复性。绝对误差需要独立量具测得相同边界。</p><a href="../measurement.md">几何测量与质量检查 ↗</a></aside>
     </div>
     <article class="panel validation" id="validation" hidden>
       <div class="toolbar"><h3>几何测量验证</h3><fieldset class="seg"><legend class="sr">验证来源</legend><label><input type="radio" name="validation-mode" value="board" checked>实拍标定板</label><label><input type="radio" name="validation-mode" value="synthetic">合成真值</label></fieldset></div>

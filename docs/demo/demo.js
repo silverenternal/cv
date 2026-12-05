@@ -6,7 +6,9 @@
   const number = (value, digits = 2) => Number.isFinite(value) ? value.toFixed(digits) : '无数据';
   const radios = (name) => [...document.querySelectorAll(`input[name="${name}"]`)];
   const selected = (name) => radios(name).find((input) => input.checked).value;
-  const onChange = (name, callback) => radios(name).forEach((input) => input.addEventListener('change', callback));
+  let stageBindings;
+  const listen = (el, event, callback) => el.addEventListener(event, callback, { signal: stageBindings?.signal });
+  const onChange = (name, callback) => radios(name).forEach((input) => listen(input, 'change', callback));
   const NS = 'http://www.w3.org/2000/svg';
   function vector(tag, attrs, text) {
     const el = document.createElementNS(NS, tag);
@@ -24,7 +26,7 @@
     const [w, h] = d.size;
     const corner = get('corner');
     function draw() {
-      const rectified = selected('calib-mode') === 'rectified';
+      const rectified = d.rectified && selected('calib-mode') === 'rectified';
       const images = rectified ? d.rectified : d.raw;
       const pair = (rectified ? d.after : d.before)[corner.selectedIndex];
       ['left', 'right'].forEach((side, index) => {
@@ -32,6 +34,10 @@
         if (img.getAttribute('src') !== images[index]) img.src = images[index];
         const overlay = get('cal-mark-' + side);
         overlay.setAttribute('viewBox', `0 0 ${w} ${h}`);
+        if (!pair) {
+          overlay.replaceChildren();
+          return;
+        }
         const x = pair[index * 2], y = pair[index * 2 + 1];
         const line = { x1: 0, y1: pair[1], x2: w, y2: pair[1], 'stroke-dasharray': '5 4' };
         const dot = { cx: x, cy: y, fill: 'none', r: Math.max(w, h) * 0.022 };
@@ -43,11 +49,16 @@
           vector('circle', { cx: x, cy: y, r: Math.max(w, h) * 0.004, fill: '#fff2a5' })
         );
       });
-      setText('cal-vertical', number(Math.abs(pair[1] - pair[3])));
-      setText('corner-coordinate', `左 y ${number(pair[1], 1)} · 右 y ${number(pair[3], 1)} px`);
+      setText('cal-vertical', pair ? number(Math.abs(pair[1] - pair[3])) : '—');
+      setText('corner-coordinate', pair ? `左 y ${number(pair[1], 1)} · 右 y ${number(pair[3], 1)} px` : '当前图像无公共角点');
     }
-    d.ids.forEach((id) => corner.add(new Option(String(id), String(id))));
-    corner.addEventListener('change', draw);
+    const lastCorner = corner.value;
+    corner.replaceChildren(...d.ids.map((id) => new Option(String(id), String(id))));
+    if (d.ids.includes(Number(lastCorner)) && lastCorner !== '') corner.value = lastCorner;
+    corner.disabled = !d.ids.length;
+    radios('calib-mode').find(r => r.value === 'rectified').disabled = !d.rectified;
+    if (!d.rectified) radios('calib-mode').find(r => r.value === 'raw').checked = true;
+    listen(corner, 'change', draw);
     onChange('calib-mode', draw);
     setText('cal-base', number(d.baselineMm));
     setText('cal-rms', number(d.rms, 3));
@@ -120,17 +131,15 @@
       setText('azimuth-value', yaw + '°');
       setText('elevation-value', pitch + '°');
     }
-    if (!faces.length) radios('cloud-mode').find((r) => r.value === 'faces').disabled = true;
-    if (d.meshUrl) {
-      get('cloud-download').href = d.meshUrl;
-      get('cloud-download').hidden = false;
-    }
-    get('front').addEventListener('click', () => {
+    radios('cloud-mode').find((r) => r.value === 'faces').disabled = !faces.length;
+    get('cloud-download').hidden = !d.meshUrl;
+    if (d.meshUrl) get('cloud-download').href = d.meshUrl;
+    listen(get('front'), 'click', () => {
       get('azimuth').value = 0; get('elevation').value = 0; draw();
     });
-    for (const id of ['azimuth', 'elevation']) get(id).addEventListener('input', draw);
+    for (const id of ['azimuth', 'elevation']) listen(get(id), 'input', draw);
     onChange('cloud-mode', draw);
-    get('cloud-color').addEventListener('change', draw);
+    listen(get('cloud-color'), 'change', draw);
     setText('cloud-count', points.length.toLocaleString('zh-CN'));
     setText('face-count', faces.length.toLocaleString('zh-CN'));
     setText('cloud-range', number(min[2]) + '–' + number(max[2]));
@@ -141,8 +150,8 @@
   function inference(d) {
     const { width, height } = d.grid;
     const sliderX = get('probe-x'), sliderY = get('probe-y');
-    sliderX.max = width; sliderY.max = height;
-    sliderX.value = Math.ceil(width / 2); sliderY.value = Math.ceil(height / 2);
+    if (Number(sliderX.max) !== width) { sliderX.max = width; sliderX.value = Math.ceil(width / 2); }
+    if (Number(sliderY.max) !== height) { sliderY.max = height; sliderY.value = Math.ceil(height / 2); }
     if (d.images.left) get('infer-input').src = d.images.left;
     else get('input-figure').hidden = true;
     function drawMap() {
@@ -170,7 +179,7 @@
       setText('probe-disp', number(d.grid.disparity[i], 2));
     }
     document.querySelectorAll('.probe').forEach((plane) => {
-      plane.addEventListener('click', (event) => {
+      listen(plane, 'click', (event) => {
         const box = plane.getBoundingClientRect();
         if (!box.width || !box.height) return;
         sliderX.value = Math.floor((event.clientX - box.left) / box.width * width) + 1;
@@ -178,9 +187,9 @@
         drawPoint();
       });
     });
-    [sliderX, sliderY].forEach((el) => el.addEventListener('input', drawPoint));
+    [sliderX, sliderY].forEach((el) => listen(el, 'input', drawPoint));
     onChange('map-mode', drawMap);
-    setText('model-name', d.model + ' 归档回放');
+    setText('model-name', liveMode ? d.model : d.model + ' 归档回放');
     setText('infer-size', d.size.join(' × ') + ' px');
     source('infer-source', d.source);
     drawMap();
@@ -310,7 +319,141 @@
     drawSeries();
   }
 
+  function liveMeasurement(d) {
+    get('measure-overlay').src = d.overlay;
+    setText('measure-size', d.accepted ? number(d.length) + ' × ' + number(d.width) : '—');
+    setText('measure-rms', number(d.rms));
+    const series = get('measure-series');
+    const chart = get('frame-chart');
+    const samples = d.frames.filter(f => f.accepted);
+    const references = [get('reference-length'), get('reference-width')];
+    function drawError() {
+      const [length, width] = references.map(input => input.valueAsNumber);
+      const signed = value => (value >= 0 ? '+' : '−') + number(Math.abs(value));
+      setText('reference-error', d.accepted && length > 0 && width > 0 ?
+        `当前偏差 ${signed(d.length - length)} / ${signed(d.width - width)} mm` :
+        '填写参照尺寸以比较当前通过帧的长宽偏差。');
+    }
+    references.forEach((input, index) => {
+      input.placeholder = d.reference ? String(d.reference[index]) : '';
+      if (!input.dataset.edited) input.value = d.reference ? d.reference[index] : '';
+      listen(input, 'input', () => { input.dataset.edited = 'true'; drawError(); });
+    });
+    drawError();
+    function draw() {
+      const key = series.value;
+      const ys = samples.map(f => f[key]);
+      const mean = ys.reduce((a, b) => a + b, 0) / ys.length;
+      setText('measure-sd', ys.length > 1 ?
+        number(Math.sqrt(ys.reduce((sum, n) => sum + (n - mean) ** 2, 0) / (ys.length - 1))) : '—');
+      const nodes = [];
+      if (ys.length) {
+        const min = Math.min(...ys), max = Math.max(...ys);
+        const x = i => 50 + 550 * i / Math.max(1, d.frames.length - 1);
+        const y = f => 110 - 90 * (f[key] - min) / Math.max(.01, max - min);
+        nodes.push(vector('text', { x: 4, y: 18, class: 'axis-label' }, number(max)),
+                   vector('text', { x: 4, y: 114, class: 'axis-label' }, number(min)));
+        d.frames.forEach((frame, i) => {
+          if (frame.accepted) {
+            nodes.push(vector('circle', { cx: x(i), cy: y(frame), r: 4, fill: '#176257' }));
+            if (d.frames[i - 1]?.accepted) {
+              nodes.push(vector('line', { x1: x(i - 1), y1: y(d.frames[i - 1]), x2: x(i), y2: y(frame), stroke: '#176257' }));
+            }
+          } else {
+            nodes.push(vector('text', { x: x(i) - 4, y: 142, fill: '#91511d' }, '×'));
+          }
+        });
+      } else {
+        nodes.push(vector('text', { x: 30, y: 80, class: 'axis-label' }, '目前没有通过质量筛选的尺寸读数'));
+      }
+      chart.replaceChildren(...nodes);
+    }
+    listen(series, 'change', draw);
+    draw();
+    source('measure-source', `${d.method} · 最近 ${d.frames.length} 帧中 ${samples.length} 帧通过`);
+    source('live-measure-quality', d.reason ? '拒绝原因 · ' + d.reason : '');
+  }
+
+  const liveMode = location.protocol !== 'file:' && new URLSearchParams(location.search).get('live') === '1';
+  let liveFrame, paused = false, currentStage;
   const tabs = [...document.querySelectorAll('[role=tab]')];
+  function drawLive() {
+    stageBindings?.abort();
+    stageBindings = new AbortController();
+    const section = get(currentStage);
+    const error = section.querySelector('.live-stage-message');
+    const data = liveFrame?.stages[currentStage];
+    const available = data && (currentStage !== 'cloud' || data.points.length);
+    section.classList.toggle('stage-unavailable', !available);
+    error.hidden = Boolean(available);
+    error.textContent = liveFrame?.errors[currentStage] ??
+      (data ? '当前帧没有有效的米制三维点。' : '等待后台处理下一对图像…');
+    if (available) (currentStage === 'measurement' ? liveMeasurement : stages[currentStage])(data);
+  }
+
+  function startLive() {
+    get('live-controls').hidden = false;
+    get('live-calibration').hidden = false;
+    get('live-reference').hidden = false;
+    document.body.classList.add('live-mode');
+    setText('inference-lead', '对照当前校正左图与同帧深度输出，选择位置可查看视差与毫米深度。');
+    setText('measure-title', '当前帧尺寸与测量质量');
+    setText('measure-lead', '逐帧拟合双目观测中的同一三维矩形，记录通过的尺寸和被拒绝的帧。');
+    setText('measure-readout-title', '当前尺寸与重复性');
+    get('measure-series').replaceChildren(new Option('长边', 'length'), new Option('短边', 'width'));
+    get('measure-frame').closest('.controls').hidden = true;
+    document.querySelectorAll('main > [role=tabpanel]').forEach(section => {
+      const p = document.createElement('p');
+      p.className = 'notice live-stage-message';
+      section.insertBefore(p, section.querySelector('.layout'));
+    });
+    let version = -1, packet;
+    async function poll() {
+      try {
+        const response = await fetch('/api/frame?since=' + version, { signal: AbortSignal.timeout(2500) });
+        if (!response.ok) throw new Error(response.statusText);
+        if (response.status !== 204) {
+          packet = await response.json();
+          version = packet.version;
+          const changed = liveFrame?.sequence !== packet.frame?.sequence;
+          liveFrame = packet.frame;
+          paused = packet.paused;
+          setText('live-source', packet.source);
+          setText('live-pause', paused ? '继续' : '暂停');
+          get('live-cal-download').hidden = !packet.hasCalibration;
+          document.querySelector('[data-live-action="capture"]').disabled = !liveFrame;
+          document.querySelector('[data-live-action="solve"]').disabled = packet.sampleCount < 8;
+          if (changed) drawLive();
+          source('live-message', packet.message);
+        }
+        setText('live-frame', liveFrame ?
+          `#${liveFrame.sequence} · ${liveFrame.id} · ${liveFrame.timeMs} ms${paused ? ' · 已暂停' : ''}` :
+          '等待有效图像');
+        setText('live-samples', `已采集 ${packet?.sampleCount ?? 0} 对 · 至少需要 8 对`);
+      } catch {
+        version = -1;
+        setText('live-frame', '后台连接中断 · 显示最后收到的帧');
+      }
+      setTimeout(poll, 180);
+    }
+    async function control(action) {
+      try {
+        const response = await fetch('/api/control', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, sequence: liveFrame?.sequence })
+        });
+        if (!response.ok) throw new Error((await response.json()).error);
+        if (action === 'solve') source('live-message', '正在求解标定…');
+      } catch (error) {
+        source('live-message', error.message);
+      }
+    }
+    get('live-pause').addEventListener('click', () => control(paused ? 'resume' : 'pause'));
+    document.querySelectorAll('[data-live-action]').forEach(button => {
+      button.addEventListener('click', () => control(button.dataset.liveAction));
+    });
+    poll();
+  }
   const stages = { calibration, cloud, inference, measurement };
   const ready = new Set();
   function show(id, updateHash = true) {
@@ -322,7 +465,10 @@
       tab.tabIndex = current ? 0 : -1;
       get(tab.getAttribute('aria-controls')).hidden = !current;
     });
-    if (!ready.has(id)) {
+    if (liveMode) {
+      currentStage = id;
+      drawLive();
+    } else if (!ready.has(id)) {
       try {
         stages[id](window.STEREO_DEMO[id]);
         ready.add(id);
@@ -350,5 +496,6 @@
   });
   window.addEventListener('popstate', () => show(location.hash.slice(1), false));
   window.addEventListener('hashchange', () => show(location.hash.slice(1), false));
+  if (liveMode) startLive();
   show(location.hash.slice(1), false);
 })();

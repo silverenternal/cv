@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('demo', 'capture', 'calibrate', 'cloud', 'infer', 'measure')] [string]$Task,
+    [ValidateSet('demo', 'live', 'capture', 'calibrate', 'cloud', 'infer', 'measure')] [string]$Task,
     [ValidateRange(0, 255)] [int]$Camera = 0,
     [string]$Data = 'stereo-calib/runs/board',
     [string]$Results = 'stereo-calib/runs/calib',
@@ -10,6 +10,12 @@ param(
     [switch]$Mesh,
     [string]$Manifest,
     [switch]$Synthetic,
+    [switch]$UseCamera,
+    [string]$Pairs,
+    [string]$Las2,
+    [string]$Yolo,
+    [string]$SaveCalib,
+    [ValidateRange(1, 65535)] [int]$Port = 8765,
     [string]$Calib,
     [string]$Left,
     [string]$Right,
@@ -33,6 +39,20 @@ try {
     $dataPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Data)
     $resultPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Results)
     switch ($Task) {
+        'live' {
+            $callArgs = @((Join-Path $PSScriptRoot 'scripts/live_server.py'), '--port', "$Port")
+            if ($UseCamera) { $callArgs += @('--camera', "$Camera") }
+            foreach ($parameter in @(
+                @{Flag='--pairs'; Value=$Pairs}, @{Flag='--manifest'; Value=$Manifest},
+                @{Flag='--calib'; Value=$Calib}, @{Flag='--las2'; Value=$Las2},
+                @{Flag='--yolo'; Value=$Yolo}, @{Flag='--save-calib'; Value=$SaveCalib}
+            )) {
+                if ($parameter.Value) {
+                    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($parameter.Value)
+                    $callArgs += @($parameter.Flag, $path)
+                }
+            }
+        }
         'capture'   { $callArgs = @('-m', 'examples.capture_stereo', '--device', "$Camera", '--out', $dataPath) }
         'calibrate' { $callArgs = @('-m', 'examples.perform_calibration', '--data-path', $dataPath, '--output-path', $resultPath) }
         'cloud' {

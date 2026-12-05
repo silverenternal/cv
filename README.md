@@ -1,6 +1,13 @@
 # 双目视觉实验
 
-**无相机演示**　下载仓库后双击 `docs/demo/index.html`。页面随附真实标定角点、带三角面的点云、已保存的键盘深度输出和逐帧测量记录，离线即可操作，无需 Python、权重或相机。Windows 也可用 `.\run.ps1 demo` 显示文件路径。[下载项目 ZIP](https://github.com/silverenternal/cv/archive/refs/heads/main.zip) · [演示文件](docs/demo/index.html) · [数据来源及单位](docs/demo/data-sources.md)
+**实时工作台。** 从仓库根目录启动后端，再打开终端打印的本机地址。四个面板会随同一对输入图像更新。没有相机时默认使用持续生成的双目标定板，也可读取本地同步图像对。相机采集、在线标定、模型启用与参数说明见[实时工作台文档](docs/live.md)。
+
+| 环境 | 首次准备后启动 |
+| --- | --- |
+| Windows PowerShell | `.\setup.ps1`，然后 `.\run.ps1 live` |
+| Linux | `bash prepare.sh stereo-calib`、`bash setup.sh --calib`，然后 `.venv-stereo/bin/python scripts/live_server.py` |
+
+**离线归档**　下载仓库后双击 `docs/demo/index.html`。页面随附真实标定角点、带三角面的点云、已保存的键盘深度输出和逐帧测量记录，离线即可操作，无需 Python、权重或相机。Windows 也可用 `.\run.ps1 demo` 显示文件路径。[下载项目 ZIP](https://github.com/silverenternal/cv/archive/refs/heads/main.zip) · [演示文件](docs/demo/index.html) · [数据来源及单位](docs/demo/data-sources.md)
 
 ![标定、表面重建、归档深度和尺寸测量的交互演示预览](docs/demo/preview.jpg)
 

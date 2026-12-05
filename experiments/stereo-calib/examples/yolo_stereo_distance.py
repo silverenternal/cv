@@ -89,9 +89,17 @@ def detect_onnx(net, img: np.ndarray, input_size=(640, 640),
                 conf: float = 0.4, nms: float = 0.5) -> list[tuple]:
     """YOLOv8 ONNX 后端。输出形状 (1, 84, 8400) -> (8400, 84)。"""
     h, w = img.shape[:2]
-    blob = cv2.dnn.blobFromImage(img, 1/255.0, input_size, swapRB=True, crop=False)
+    scale = min(input_size[0] / w, input_size[1] / h)
+    width, height = round(w * scale), round(h * scale)
+    x_pad, y_pad = (input_size[0] - width) // 2, (input_size[1] - height) // 2
+    padded = np.full((input_size[1], input_size[0], 3), 114, dtype=np.uint8)
+    padded[y_pad:y_pad + height, x_pad:x_pad + width] = cv2.resize(img, (width, height))
+    blob = cv2.dnn.blobFromImage(padded, 1/255.0, input_size, swapRB=True, crop=False)
     net.setInput(blob)
-    out = net.forward()[0].T  # (8400, 84)
+    output = net.forward()
+    if output.ndim != 3 or output.shape[:2] != (1, 84):
+        raise ValueError("Expected a COCO YOLOv8 detector exported without NMS (shape 1 × 84 × anchors)")
+    out = output[0].T
     scores = out[:, 4:]
     cls_ids = np.argmax(scores, axis=1)
     confs = np.max(scores, axis=1)
@@ -109,20 +117,20 @@ def detect_onnx(net, img: np.ndarray, input_size=(640, 640),
     ])
     if len(boxes_xyxy) == 0:
         return []
-    indices = cv2.dnn.NMSBoxes(boxes_xyxy.tolist(), confs.tolist(), conf, nms)
+    boxes_xywh[:, :2] = boxes_xyxy[:, :2]
+    indices = cv2.dnn.NMSBoxesBatched(boxes_xywh.tolist(), confs.tolist(), cls_ids.tolist(), conf, nms)
     if len(indices) == 0:
         return []
     indices = indices.flatten()
 
     # 缩放回原图
-    scale_x = w / input_size[0]
-    scale_y = h / input_size[1]
     boxes = []
     for i in indices:
         x1, y1, x2, y2 = boxes_xyxy[i]
-        x1, x2 = int(x1 * scale_x), int(x2 * scale_x)
-        y1, y2 = int(y1 * scale_y), int(y2 * scale_y)
-        boxes.append((x1, y1, x2, y2, int(cls_ids[i]), float(confs[i])))
+        x1, x2 = np.clip((np.array([x1, x2]) - x_pad) * w / width, 0, w).astype(int)
+        y1, y2 = np.clip((np.array([y1, y2]) - y_pad) * h / height, 0, h).astype(int)
+        if x2 > x1 and y2 > y1:
+            boxes.append((x1, y1, x2, y2, int(cls_ids[i]), float(confs[i])))
     return boxes
 
 

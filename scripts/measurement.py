@@ -50,16 +50,19 @@ def select_box(items, target_class, min_confidence, camera):
     return candidates[0]
 
 
-def load_view(spec, camera, base, target_class, min_confidence):
+def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
     if not isinstance(spec, dict):
         raise InvalidFrame("view must contain observation fields")
     w, h = camera.size
     gray = None
-    if "image" in spec:
+    if image is None and "image" in spec:
         path = base / spec["image"]
         image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
         if image is None or image.shape[:2] != (h, w):
             raise InvalidFrame(f"{path.name}: image must decode at {w}x{h}")
+    if image is not None:
+        if image.shape[:2] != (h, w):
+            raise InvalidFrame(f"Image must be {w}x{h}")
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     box = None
     if "detections" in spec:
@@ -118,7 +121,7 @@ def choose_fit(rig, left, right, ordered, limit):
     return good[0]
 
 
-def write_overlay(path, views, corners, result, accepted):
+def measurement_overlay(views, corners, result, accepted):
     panels = []
     for side, ((_, gray, box, _), observed, projected) in enumerate(zip(views, corners, result["projected_corners_px"])):
         panel = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
@@ -137,7 +140,12 @@ def write_overlay(path, views, corners, result, accepted):
         panels.append(panel)
     h = max(p.shape[0] for p in panels)
     panels = [cv2.copyMakeBorder(p, 0, h - p.shape[0], 0, 0, cv2.BORDER_CONSTANT) for p in panels]
-    ok, encoded = cv2.imencode(".jpg", np.hstack(panels), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return np.hstack(panels)
+
+
+def write_overlay(path, views, corners, result, accepted):
+    overlay = measurement_overlay(views, corners, result, accepted)
+    ok, encoded = cv2.imencode(".jpg", overlay, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if not ok:
         raise OSError("overlay encoding failed")
     encoded.tofile(path)

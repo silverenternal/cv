@@ -1,0 +1,117 @@
+"""Exercise the real local API without a camera, model, or accelerator."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from live_pipeline import Simulation, StereoPipeline
+from examples.yolo_stereo_distance import detect_onnx
+from stereo_calib.utils.load_calibration import load_stereo_calibration
+
+
+class LiveWorkbenchTests(unittest.TestCase):
+    @contextmanager
+    def launch(self):
+        env = dict(os.environ, OPENCV_OPENCL_RUNTIME="disabled", PYTHONUTF8="1")
+        child = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts/live_server.py"), "--port", "0", "--hz", "4"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            line = child.stdout.readline()
+            self.assertIn("http://127.0.0.1:", line)
+            yield line.split()[-1].rstrip("/")
+        finally:
+            child.terminate()
+            child.communicate(timeout=10)
+
+    def test_frames_publish_four_products_and_pause_holds_sequence(self):
+        with self.launch() as url:
+            def get(path):
+                with urlopen(url + path, timeout=4) as response:
+                    return json.load(response)
+            def command(name, sequence=None):
+                content = json.dumps(dict(action=name, sequence=sequence)).encode()
+                with urlopen(Request(url + "/api/control", content, {"Content-Type": "application/json"}),
+                             timeout=4) as response:
+                    self.assertEqual(response.status, 202)
+            def wait(predicate):
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    packet = get("/api/frame")
+                    if predicate(packet):
+                        return packet
+                    time.sleep(.05)
+                self.fail("Timed out waiting for workbench state")
+
+            first = wait(lambda p: p["frame"] is not None)["frame"]
+            second = wait(lambda p: p["frame"]["sequence"] > first["sequence"] and
+                          p["frame"]["stages"]["measurement"]["accepted"])["frame"]
+            self.assertEqual(set(second["stages"]), {"calibration", "cloud", "inference", "measurement"})
+            cal, cloud, depth, measure = [second["stages"][s] for s in ("calibration", "cloud", "inference", "measurement")]
+            self.assertGreater(len(cal["ids"]), 12)
+            self.assertNotEqual(first["stages"]["calibration"]["raw"][0], cal["raw"][0])
+            self.assertIn("SGBM", depth["model"])
+            self.assertGreater(len(cloud["faces"]), 50)
+            self.assertEqual(measure["seq"], second["sequence"])
+            self.assertTrue(measure["accepted"], measure["reason"])
+            self.assertAlmostEqual(measure["length"], 175, delta=3)
+            with urlopen(url + cloud["meshUrl"], timeout=4) as response:
+                self.assertTrue(response.read().startswith(b"ply\n"))
+            command("capture", second["sequence"])
+            wait(lambda p: p["sampleCount"] == 1)
+            command("pause")
+            paused = wait(lambda p: p["paused"])
+            time.sleep(.4)
+            self.assertEqual(get("/api/frame")["frame"]["sequence"], paused["frame"]["sequence"])
+            with urlopen(url + f"/api/frame?since={paused['version']}", timeout=4) as response:
+                self.assertEqual(response.status, 204)
+            command("resume")
+            wait(lambda p: p["frame"]["sequence"] > paused["frame"]["sequence"])
+
+    def test_solve_from_captured_observations_exports_project_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pipeline = StereoPipeline(Path(temp))
+            sim = Simulation(pipeline.board)
+            for seq in range(1, 32, 3):
+                _, images, _ = sim.read(seq)
+                pipeline.capture(pipeline.corners(images), sim.size)
+            data = pipeline.solve()
+            path = Path(temp) / "calibration.json"
+            path.write_text(json.dumps(data))
+            calibration = load_stereo_calibration(path)
+            self.assertAlmostEqual(calibration.baseline_mm, 64, delta=4)
+            self.assertLess(calibration.rms_stereo, .7)
+            self.assertEqual(pipeline.revision, 1)
+
+    def test_yolo_postprocessor_undoes_letterboxing_and_filters_duplicates(self):
+        class SavedOutput:
+            def setInput(self, blob):
+                self.shape = blob.shape
+
+            def forward(self):
+                output = np.zeros((1, 84, 3), dtype=np.float32)
+                output[0, :4, :] = np.array([[320, 320, 320], [320, 320, 320],
+                                             [320, 320, 320], [160, 160, 160]])
+                output[0, 4 + 66, :2] = [.9, .8]
+                output[0, 4 + 64, 2] = .7
+                return output
+
+        net = SavedOutput()
+        boxes = detect_onnx(net, np.zeros((360, 1280, 3), dtype=np.uint8))
+        self.assertEqual(net.shape, (1, 3, 640, 640))
+        self.assertEqual([b[:5] for b in boxes], [(320, 20, 960, 340, 66), (320, 20, 960, 340, 64)])
+
+
+if __name__ == "__main__":
+    unittest.main()
