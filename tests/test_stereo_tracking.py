@@ -67,6 +67,28 @@ class StereoTrackingTests(unittest.TestCase):
                          (None, "ambiguous"))
         self.assertIsNone(tracker.id)
 
+    def test_texture_resolves_same_row_distractor_and_rejects_wrong_pair(self):
+        tracker = StereoTrack()
+        left = Detection((400, 270, 528, 358), .87)
+        true = Detection((310, 270, 438, 358), .81)
+        decoy = Detection((150, 270, 278, 358), .97)
+        left_image = np.zeros((640, 960, 3), np.uint8)
+        right_image = np.zeros_like(left_image)
+        columns = np.broadcast_to(np.where(np.arange(128) % 26 < 13, 190, 45), (88, 128))
+        rows = np.broadcast_to(np.where(np.arange(88)[:, None] % 20 < 10, 175, 30), (88, 128))
+        for image, detection, pattern in ((left_image, left, columns), (right_image, true, columns),
+                                          (right_image, decoy, rows)):
+            x1, y1, x2, y2 = detection.box
+            image[y1:y2, x1:x2] = pattern[:, :, None]
+        rig = self.pipeline.rig
+        pair, state = tracker.update(([left], [decoy, true]), rig, self.transforms, 0,
+                                     images=(left_image, right_image))
+        self.assertEqual((pair, state), ((0, 1), "tracking"))
+        self.assertGreater(tracker.appearance, .8)
+        tracker.reset()
+        self.assertEqual(tracker.update(([left], [decoy]), rig, self.transforms, .3,
+                                        images=(left_image, right_image)), (None, "appearance_mismatch"))
+
     def test_model_boxes_feed_original_pixel_geometry_and_reset_on_target_change(self):
         class SavedDetector:
             def __init__(self):

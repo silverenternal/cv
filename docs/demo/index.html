@@ -89,7 +89,7 @@
     <div class="layout">
       <div class="panel">
         <div class="toolbar"><h3>几何投影</h3><fieldset class="seg"><legend class="sr">几何显示方式</legend><label><input type="radio" name="cloud-mode" value="points" checked>点云</label><label><input type="radio" name="cloud-mode" value="faces">三角网格</label></fieldset></div>
-        <div class="cloud-plane dark"><svg id="cloud-svg" viewBox="0 0 660 360" role="img" aria-label="采样点云的正交投影，滑动下方控件改变视角"></svg></div>
+        <div class="cloud-plane dark"><svg id="cloud-svg" viewBox="0 0 660 360" role="img" aria-label="采样点云的正交投影，滑动下方控件改变视角"></svg><canvas id="cloud-canvas" width="660" height="360" role="img" aria-label="实时点云和网格，滑动下方控件改变视角" hidden></canvas></div>
         <div class="controls sliders"><label for="cloud-color">着色 <select id="cloud-color"><option value="depth">相机深度</option><option value="rgb">左目纹理</option></select></label><label>方位角 <input id="azimuth" type="range" min="-180" max="180" value="16" step="2"><output for="azimuth" id="azimuth-value">16°</output></label><label>俯仰角 <input id="elevation" type="range" min="-80" max="80" value="-8" step="2"><output for="elevation" id="elevation-value">−8°</output></label><button id="front" type="button">正视图</button></div>
         <p class="source" id="cloud-source"></p>
       </div>
@@ -133,7 +133,7 @@
           <figure><div class="image-plane"><img id="track-right-image" alt="右目目标画面"><svg id="track-right-boxes" class="overlay" aria-hidden="true"></svg></div><figcaption>右目 <small id="track-right-conf"></small></figcaption></figure>
         </div>
         <div class="tracker-status controls" id="tracker-status" hidden>
-          <strong id="track-id"></strong><span id="track-state"></span><span id="track-frame" class="mono"></span>
+          <strong id="track-id"></strong><span id="track-state"></span><span id="track-appearance"></span><span id="track-frame" class="mono"></span>
         </div>
         <figure class="measure-plane dark"><img id="measure-overlay" alt="历史报告中的左右目键盘外壳边界与拟合轮廓" loading="lazy"></figure>
         <div class="toolbar chart-tools"><h3>逐帧尺寸</h3><label class="sr" for="measure-series">统计量</label><select id="measure-series"><option value="scaled">参照长边换算的宽度</option><option value="length">直接测得的长边</option><option value="width">直接测得的短边</option></select></div>

@@ -73,7 +73,7 @@ input[type=range] { width: clamp(72px,8vw,132px); accent-color: var(--teal); min
 .readout p { color: var(--muted); font-size: 14px; margin-top: 10px; }
 .readout a { display: inline-block; margin-top: 12px; }
 .cloud-plane { line-height: 0; padding: 4px; }
-.cloud-plane svg { width: 100%; height: auto; }
+.cloud-plane svg, .cloud-plane canvas { width: 100%; height: auto; }
 .cloud-plane line, .cloud-plane path, .overlay line, .overlay circle { vector-effect: non-scaling-stroke; }
 .scale { gap: 9px; font-size: 12px; color: var(--muted); }
 .scale b { flex: 1; height: 7px; background: linear-gradient(to right, #f4ca76, #69bfad, #4981b8); border-radius: 3px; }

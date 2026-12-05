@@ -62,6 +62,12 @@ class LiveWorkbenchTests(unittest.TestCase):
             first = wait(lambda p: p["frame"] is not None)["frame"]
             second = wait(lambda p: p["frame"]["sequence"] > first["sequence"] and
                           p["frame"]["stages"]["measurement"]["accepted"])["frame"]
+            visible = get("/api/frame?view=measurement")
+            self.assertEqual(list(visible["frame"]["stages"]), ["measurement"])
+            status = get("/api/frame?view=status")
+            self.assertTrue(status["frame"]["calibrated"])
+            self.assertEqual(status["frame"]["stages"], {})
+            self.assertLess(len(json.dumps(status)), len(json.dumps(visible)) / 5)
             self.assertEqual(set(second["stages"]), {"calibration", "cloud", "inference", "measurement"})
             cal, cloud, depth, measure = [second["stages"][s] for s in ("calibration", "cloud", "inference", "measurement")]
             self.assertGreater(len(cal["ids"]), 12)

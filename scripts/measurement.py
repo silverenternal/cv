@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from dataclasses import dataclass
 
 os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
 import cv2
@@ -51,6 +52,15 @@ def select_box(items, target_class, min_confidence, camera):
     return candidates[0]
 
 
+@dataclass
+class View:
+    corners: np.ndarray
+    gray: np.ndarray
+    box: np.ndarray | None
+    manual: bool
+    sigma: list | None
+
+
 def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
     if not isinstance(spec, dict):
         raise InvalidFrame("view must contain observation fields")
@@ -74,17 +84,19 @@ def load_view(spec, camera, base, target_class, min_confidence, *, image=None):
             raise InvalidFrame("detections must be a list or path to a detection list")
         box = select_box(items, target_class, min_confidence, camera)
     manual = "corners_px" in spec
+    sigma = None
     if manual:
         corners = check_corners(spec["corners_px"], camera)
     elif box is not None and gray is not None:
-        corners = check_corners(roi_outline(image, box, camera), camera)
+        outline, sigma = roi_outline(image, box, camera, include_sigma=True)
+        corners = check_corners(outline, camera)
     else:
         raise InvalidFrame("supply corners_px, or an image and saved detections")
     if box is not None and (np.any(corners < box[:2]) or np.any(corners > box[2:])):
         raise InvalidFrame("object corners extend beyond detection ROI")
     if gray is None:
         gray = np.full((h, w), 35, np.uint8)
-    return corners, gray, box, manual
+    return View(corners, gray, box, manual, sigma)
 
 
 class RejectedFit(InvalidFrame):
@@ -94,15 +106,19 @@ class RejectedFit(InvalidFrame):
         self.right = right
 
 
-def choose_fit(rig, left, right, ordered, limit):
+def choose_fit(rig, left, right, ordered, limit, *, sigma_px=None):
+    left_sigma, right_sigma = np.asarray(sigma_px, dtype=float) if sigma_px is not None else (None, None)
     if not ordered and np.sign(cv2.contourArea(left.astype(np.float32), oriented=True)) != np.sign(
             cv2.contourArea(right.astype(np.float32), oriented=True)):
         right = right[::-1]
+        if right_sigma is not None:
+            right_sigma = right_sigma[::-1]
     fits, problems = [], []
     for shift in range(1 if ordered else 4):
         r = np.roll(right, shift, axis=0).copy()
         try:
-            result = fit_rectangle(rig, left, r)
+            weights = None if sigma_px is None else (left_sigma, np.roll(right_sigma, shift))
+            result = fit_rectangle(rig, left, r, sigma_px=weights)
         except (InvalidFrame, np.linalg.LinAlgError) as exc:
             problems.append(str(exc))
             continue
@@ -122,12 +138,17 @@ def choose_fit(rig, left, right, ordered, limit):
     return good[0]
 
 
+def fit_views(rig, views, limit):
+    sigma = [v.sigma if v.sigma is not None else [.4] * 4 for v in views] if any(v.sigma for v in views) else None
+    return choose_fit(rig, *(v.corners for v in views), all(v.manual for v in views), limit, sigma_px=sigma)
+
+
 def measurement_overlay(views, corners, result, accepted, *, draw_roi=True):
     panels = []
-    for side, ((_, gray, box, _), observed, projected) in enumerate(zip(views, corners, result["projected_corners_px"])):
-        panel = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-        if draw_roi and box is not None:
-            p = box.round().astype(int)
+    for side, (view, observed, projected) in enumerate(zip(views, corners, result["projected_corners_px"])):
+        panel = cv2.cvtColor(view.gray, cv2.COLOR_GRAY2BGR)
+        if draw_roi and view.box is not None:
+            p = view.box.round().astype(int)
             cv2.rectangle(panel, tuple(p[:2]), tuple(p[2:]), (230, 155, 40), 2)
         line_color = (48, 214, 120) if accepted else (60, 60, 240)
         cv2.polylines(panel, [np.int32(np.rint(projected))], True, line_color, 2, cv2.LINE_AA)
@@ -169,10 +190,10 @@ def run(calibration, manifest_file, folder, max_rms=2., min_confidence=.50):
         try:
             views = [load_view(spec[side], camera, manifest_file.parent, manifest.get("target_class", "keyboard"),
                                min_confidence) for side, camera in (("left", rig.left), ("right", rig.right))]
-            left, right = [v[0] for v in views]
+            left, right = [v.corners for v in views]
             accepted = True
             try:
-                result, right = choose_fit(rig, left, right, all(v[3] for v in views), max_rms)
+                result, right = fit_views(rig, views, max_rms)
             except RejectedFit as exc:
                 result, right = exc.result, exc.right
                 # Keep only the fit diagnostics; accepted dimensions are used by downstream tools.
@@ -181,8 +202,8 @@ def run(calibration, manifest_file, folder, max_rms=2., min_confidence=.50):
                 entry["reason"] = str(exc)
                 accepted = False
             result["observed_corners_px"] = [left.tolist(), right.tolist()]
-            result["corner_sources"] = ["supplied" if v[3] else "edge_lines_in_roi" for v in views]
-            result["roi_xyxy"] = [None if v[2] is None else v[2].tolist() for v in views]
+            result["corner_sources"] = ["supplied" if v.manual else "edge_lines_in_roi" for v in views]
+            result["roi_xyxy"] = [None if v.box is None else v.box.tolist() for v in views]
             overlay = f"overlay_{index:03d}.jpg"
             write_overlay(folder / overlay, views, (left, right), result, accepted)
             if accepted:

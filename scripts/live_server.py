@@ -164,11 +164,15 @@ class Workbench:
         for task in self.workers:
             task.thread.join(2)
 
-    def snapshot(self, since):
+    def snapshot(self, since, view=None):
         with self.lock:
             if self.version == since:
                 return None
-            return dict(version=self.version, frame=self.frame, message=self.message, paused=self.paused,
+            frame = self.frame
+            if frame is not None and view is not None:
+                frame = dict(frame, stages={key: data for key, data in frame["stages"].items() if key == view},
+                             errors={key: error for key, error in frame["errors"].items() if key == view})
+            return dict(version=self.version, frame=frame, message=self.message, paused=self.paused,
                         source=self.source.label, sampleCount=len(self.pipeline.views), modelEnabled=self.model is not None,
                         trackingEnabled=self.tracker is not None, autoCalibration=self.auto_status,
                         hasCalibration="rms_stereo_reprojection_error" in (self.pipeline.data or {}))
@@ -355,7 +359,7 @@ class Workbench:
         else:
             errors = dict.fromkeys(("inference", "measurement", "cloud"),
                                    "需要与当前输入分辨率匹配的双目标定。")
-        next_frame = dict(sequence=seq, id=frame_id, revision=pipeline.revision,
+        next_frame = dict(sequence=seq, id=frame_id, revision=pipeline.revision, calibrated=rectified is not None,
                           timeMs=round((perf_counter() - start) * 1000), stages=stages, errors=errors)
         with self.lock:
             if mesh is not None and len(mesh[2]):
@@ -437,9 +441,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             worker = self.server.workbench
-            read = {"/api/frame": worker.snapshot, "/api/model": worker.model_snapshot,
-                    "/api/tracking": worker.tracking_snapshot}[path]
-            snapshot = read(since)
+            if path == "/api/frame":
+                view = parse_qs(url.query).get("view", [None])[0]
+                if view not in (None, "status", "calibration", "cloud", "inference", "measurement"):
+                    self.send_error(400, "Unknown view")
+                    return
+                snapshot = worker.snapshot(since, view)
+            else:
+                read = worker.model_snapshot if path == "/api/model" else worker.tracking_snapshot
+                snapshot = read(since)
             if snapshot is None:
                 self.send(b"", "application/json", 204)
             else:

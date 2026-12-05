@@ -15,7 +15,7 @@ import numpy as np
 from measurement import choose_fit, read_json, run, select_box
 from measurement_demo import create_demo
 from measurement_geometry import (InvalidFrame, StereoRig, dimension_observation,
-                                  rectangle_linearization, rectangle_points, refine_dimensions)
+                                  fit_rectangle, rectangle_linearization, rectangle_points, refine_dimensions)
 
 
 class StereoMeasurementTests(unittest.TestCase):
@@ -63,12 +63,24 @@ class StereoMeasurementTests(unittest.TestCase):
                 pixels = np.roll(pixels, index % 2, axis=1)
                 fit, right = choose_fit(self.rig, *pixels, True, 2)
                 observations.append(dimension_observation(fit, pixels[0], right))
-            median = np.median([pose[6:] * 1000 for pose, _ in observations], axis=0)
+            median = np.median([pose[6:] * 1000 for pose, *_ in observations], axis=0)
             joint = refine_dimensions(self.rig, observations)
             self.assertGreaterEqual(joint["excluded"], 1)
             median_errors.append(abs(median - [280, 115]))
             joint_errors.append(abs(np.array([joint["length"], joint["width"]]) - [280, 115]))
         self.assertTrue(np.all(np.mean(joint_errors, axis=0) < np.mean(median_errors, axis=0) * .9))
+
+    def test_edge_quality_weighting_improves_noisy_stereo_dimensions(self):
+        sigma = np.array([[.18, .18, .18, .18], [.18, .18, 1.25, 1.25]])
+        unweighted, weighted = [], []
+        for seed in range(24):
+            rng = np.random.default_rng(seed)
+            pose = np.r_[rng.uniform(-.2, .2, 3), [.02, .03, .88], [.28, .115]]
+            views = self.rig.projections(rectangle_points(pose)) + rng.normal(size=(2, 4, 2)) * sigma[:, :, None]
+            for values, uncertainty in ((unweighted, None), (weighted, sigma)):
+                fit = fit_rectangle(self.rig, *views, sigma_px=uncertainty)
+                values.append(np.abs(np.array([fit["length_mm"], fit["width_mm"]]) - [280, 115]))
+        self.assertTrue(np.all(np.mean(weighted, axis=0) < np.mean(unweighted, axis=0) * .8))
 
     def test_uncertain_correspondence_and_far_object_rejected(self):
         xyz = rectangle_points(np.array([.18, .12, .02, .02, .03, .85, .28, .115]))

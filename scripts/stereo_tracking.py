@@ -40,6 +40,28 @@ def box_iou(a, b):
     return intersection / area if area > 0 else 0.
 
 
+def box_texture(image, detection):
+    x1, y1, x2, y2 = detection.box
+    dx, dy = round((x2 - x1) * .10), round((y2 - y1) * .10)
+    roi = image[y1 + dy:y2 - dy, x1 + dx:x2 - dx]
+    if not roi.size:
+        return None
+    gray = cv2.cvtColor(cv2.resize(roi, (24, 16), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    texture = gray.astype(np.float32)
+    return texture if texture.std() >= 7 else None
+
+
+def texture_similarity(left, right):
+    if left is None or right is None:
+        return None
+    template = left[2:-2, 3:-3]
+    if template.std() < 7:
+        return None
+    # The small search tolerates raw-box rounding and a few pixels of viewpoint shift.
+    correlation = cv2.matchTemplate(right, template, cv2.TM_CCOEFF_NORMED)
+    return float(np.clip(correlation.max(), -1, 1))
+
+
 class StereoFlow:
     """Refresh stereo ROIs between YOLO frames with checked sparse optical flow."""
 
@@ -152,6 +174,7 @@ class StereoTrack:
 
     def reset(self):
         self.id = self.last_seen = self.previous = None
+        self.appearance = None
 
     @staticmethod
     def box_geometry(detections, camera, rotation, projection):
@@ -184,15 +207,29 @@ class StereoTrack:
                 valid.append((score, i, j))
         return valid
 
-    def update(self, observations, rig, rectification, now):
+    def update(self, observations, rig, rectification, now, *, images=None):
         # Expire a lost association before considering a new object.
         if self.last_seen is not None and now - self.last_seen > 1.0:
             self.reset()
+        self.appearance = None
         if rig is None:
             return None, "waiting_calibration"
         if not all(observations):
             return None, "lost" if self.id is not None else "waiting_target"
         candidates = self.candidates(observations, rig, rectification)
+        scores = {}
+        if images is not None and candidates:
+            left, right = [[box_texture(image, box) for box in eye] for image, eye in zip(images, observations)]
+            verified = []
+            for score, i, j in candidates:
+                texture = texture_similarity(left[i], right[j])
+                if texture is not None and texture < .12:
+                    continue
+                scores[i, j] = texture
+                verified.append((score + .55 * (texture or 0.), i, j))
+            if not verified:
+                return None, "appearance_mismatch"
+            candidates = verified
         if self.previous is not None:
             matched = []
             for score, i, j in candidates:
@@ -207,6 +244,7 @@ class StereoTrack:
         if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < .10:
             return None, "ambiguous"
         _, i, j = candidates[0]
+        self.appearance = scores.get((i, j))
         self.previous = (observations[0][i].box, observations[1][j].box)
         self.last_seen = now
         if self.id is None:

@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from auto_calibration import make_board, solve_board
-from measurement import RejectedFit, choose_fit, load_view, measurement_overlay, read_json
+from measurement import RejectedFit, fit_views, load_view, measurement_overlay, read_json
 from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
 from stereo_tracking import StereoFlow, StereoTrack, YoloDetector
 
@@ -153,8 +153,8 @@ class MeasurementSession:
             try:
                 views = [load_view(spec, cam, base, target, .5, image=eye)
                          for spec, cam, eye in zip(specs, (rig.left, rig.right), eyes)]
-                left, right = [v[0] for v in views]
-                result, right = choose_fit(rig, left, right, all(v[3] for v in views), 2.)
+                left, right = [v.corners for v in views]
+                result, right = fit_views(rig, views, 2.)
             except RejectedFit as exc:
                 result, right, reason = exc.result, exc.right, str(exc)
             except (ValueError, OSError, KeyError, TypeError, cv2.error) as exc:
@@ -186,6 +186,7 @@ class TrackedMeasurement:
         "waiting_target": "等待左右目同时检测到待测目标。",
         "unpaired": "左右目检测框未通过极线或深度范围检查。",
         "ambiguous": "存在多个相近候选，移动或隔离待测物后继续。",
+        "appearance_mismatch": "两目候选的纹理不一致，暂不输出尺寸。",
         "lost": "当前目标暂时丢失，等待重新匹配。",
     }
 
@@ -219,13 +220,13 @@ class TrackedMeasurement:
         gray, pair, detection_source = None, None, "yolo"
         if proposal:
             observations, gray = proposal
-            pair, state = self.track.update(observations, rig, rectification, timestamp)
+            pair, state = self.track.update(observations, rig, rectification, timestamp, images=eyes)
             if pair is not None:
                 detection_source = "flow"
         if pair is None:
             gray = None
             observations = [self.detector.detect(eye) for eye in eyes]
-            pair, state = self.track.update(observations, rig, rectification, timestamp)
+            pair, state = self.track.update(observations, rig, rectification, timestamp, images=eyes)
         if previous_id != self.track.id:
             self.session.clear()
         specs = None
@@ -245,7 +246,8 @@ class TrackedMeasurement:
                   for index, d in enumerate(eye)] for side, eye in enumerate(observations)]
         height, width = eyes[0].shape[:2]
         tracking = dict(size=[width, height], images=[jpeg(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
-                        boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source)
+                        boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source,
+                        appearance=self.track.appearance)
         result = dict(sequence=sequence, id=frame_id, revision=revision,
                       measurement=dict(**readout, tracking=tracking, reference=None, method="YOLOv8n 双目追踪",
                                        timeMs=round((perf_counter() - start) * 1000)))

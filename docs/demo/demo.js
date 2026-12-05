@@ -70,6 +70,10 @@
     const points = d.points;
     const faces = d.faces || [];
     const svg = get('cloud-svg');
+    const canvas = get('cloud-canvas');
+    const context = liveMode ? canvas.getContext('2d') : null;
+    canvas.hidden = !context;
+    svg.toggleAttribute('hidden', Boolean(context));
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     points.forEach((p) => {
       for (let axis = 0; axis < 3; axis++) {
@@ -106,12 +110,29 @@
       const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
       const scale = Math.min(615 / (x1 - x0 || 1), 324 / (y1 - y0 || 1));
       const screen = projected.map(([x, y]) => [330 + (x - (x0 + x1) / 2) * scale, 180 + (y - (y0 + y1) / 2) * scale]);
-      const g = document.createDocumentFragment();
+      const g = context ? null : document.createDocumentFragment();
+      if (context) context.clearRect(0, 0, canvas.width, canvas.height);
       if (selected('cloud-mode') === 'faces' && faces.length) {
         const depth = ([a, b, c]) => projected[a][2] + projected[b][2] + projected[c][2];
         [...faces].sort((a, b) => depth(b) - depth(a)).forEach((face) => {
-          const coords = face.map((i) => screen[i].map(fixed).join(',')).join(' ');
-          g.append(vector('polygon', { points: coords, fill: texture ? textureColors[face[0]] : color(face.reduce((s,i) => s + points[i][2], 0) / 3), stroke: '#1e4a4c', 'stroke-width': .4 }));
+          const faceColor = texture ? textureColors[face[0]] : color(face.reduce((sum, i) => sum + points[i][2], 0) / 3);
+          if (context) {
+            context.beginPath();
+            context.moveTo(...screen[face[0]]);
+            context.lineTo(...screen[face[1]]);
+            context.lineTo(...screen[face[2]]);
+            context.closePath();
+            context.fillStyle = faceColor;
+            context.fill();
+          } else {
+            const coords = face.map((i) => screen[i].map(fixed).join(',')).join(' ');
+            g.append(vector('polygon', {points: coords, fill: faceColor, stroke: '#1e4a4c', 'stroke-width': .4}));
+          }
+        });
+      } else if (context) {
+        screen.forEach(([x, y], i) => {
+          context.fillStyle = colors[i];
+          context.fillRect(x - 1.3, y - 1.3, 2.6, 2.6);
         });
       } else {
         // Bucket equal depth shades into small SVG paths, keeping DOM work bounded.
@@ -125,7 +146,7 @@
           d: commands.join(''), stroke: shade, fill: 'none', 'stroke-width': 2.8, 'stroke-linecap': 'round'
         })));
       }
-      svg.replaceChildren(g);
+      if (g) svg.replaceChildren(g);
       get('cloud-key').hidden = texture;
       setText('cloud-style-note', texture ? '颜色取自校正左图。每个视角都按相同纵横比缩放至窗口。' : '颜色表示点在原相机坐标系中的深度 Z（米）。每个视角都按相同纵横比缩放至窗口。');
       setText('azimuth-value', yaw + '°');
@@ -333,8 +354,9 @@
       setText('track-frame', `#${d.seq} · ${sourceName} · ${d.timeMs} ms`);
       const states = {tracking: d.accepted ? '测量通过' : '已追踪 · 尺寸未通过',
         waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',
-        ambiguous: '候选有歧义', lost: '目标暂时丢失'};
+        ambiguous: '候选有歧义', appearance_mismatch: '两目外观不一致', lost: '目标暂时丢失'};
       setText('track-state', states[track.state]);
+      source('track-appearance', Number.isFinite(track.appearance) ? `纹理一致性 ${number(track.appearance)}` : '');
       get('tracker-status').dataset.state = d.accepted ? 'accepted' : track.state;
       ['left', 'right'].forEach((side, index) => {
         get(`track-${side}-image`).src = track.images[index];
@@ -431,7 +453,7 @@
     const error = section.querySelector('.live-stage-message');
     const neural = neuralStage();
     const tracking = trackingEnabled && currentStage === 'measurement';
-    const hasRectification = liveFrame?.stages.calibration?.rectified;
+    const hasRectification = liveFrame?.calibrated;
     const matchingModel = hasRectification && modelFrame?.revision === liveFrame.revision;
     const data = tracking ? (liveFrame && trackFrame?.revision === liveFrame.revision ? trackFrame.measurement : null) :
       neural ? (matchingModel ? modelFrame[currentStage] : null) : liveFrame?.stages[currentStage];
@@ -439,7 +461,7 @@
     section.classList.toggle('stage-unavailable', !available);
     error.hidden = Boolean(available);
     error.textContent = (tracking ? trackError ?? '等待 YOLO 检测与追踪结果…' :
-      neural ? (!hasRectification ? liveFrame?.errors[currentStage] : modelError) ??
+      neural ? (!hasRectification && liveFrame ? '需要与当前输入分辨率匹配的双目标定。' : modelError) ??
       '等待当前标定下的 LAS2-S 输出…' : liveFrame?.errors[currentStage]) ??
       (data ? '当前帧没有有效的米制三维点。' : '等待后台处理下一对图像…');
     if (available) {
@@ -467,19 +489,23 @@
       p.className = 'notice live-stage-message';
       section.insertBefore(p, section.querySelector('.layout'));
     });
-    let version = -1, packet, squareInitialized = false;
+    let version = -1, lastView, packet, squareInitialized = false;
     radios('cloud-source-mode').forEach(input => input.addEventListener('change', drawLive));
     async function poll() {
       try {
-        const response = await fetch('/api/frame?since=' + version, { signal: AbortSignal.timeout(2500) });
+        const view = requestedView();
+        const sameView = view === lastView;
+        const response = await fetch(`/api/frame?view=${view}&since=${sameView ? version : -1}`,
+          { signal: AbortSignal.timeout(2500) });
         if (!response.ok) throw new Error(response.statusText);
         if (response.status !== 204) {
           packet = await response.json();
           version = packet.version;
+          lastView = view;
           const changed = liveFrame?.sequence !== packet.frame?.sequence;
           const revised = liveFrame?.revision !== packet.frame?.revision || modelEnabled !== packet.modelEnabled ||
             trackingEnabled !== packet.trackingEnabled ||
-            !!liveFrame?.stages.calibration?.rectified !== !!packet.frame?.stages.calibration?.rectified;
+            liveFrame?.calibrated !== packet.frame?.calibrated;
           liveFrame = packet.frame;
           modelEnabled = packet.modelEnabled;
           trackingEnabled = packet.trackingEnabled;
@@ -492,8 +518,8 @@
           get('live-cal-download').hidden = !packet.hasCalibration;
           get('live-cloud-source').hidden = !modelEnabled;
           const trackingTab = trackingEnabled && currentStage === 'measurement';
-          if (revised || (changed && !neuralStage() && !trackingTab) ||
-              (currentStage === 'measurement' && !trackingTab && !liveFrame?.stages.measurement)) drawLive();
+          if (requestedView() === view && (revised || !sameView || (changed && !neuralStage() && !trackingTab)
+              || (currentStage === 'measurement' && !trackingTab && !liveFrame?.stages.measurement))) drawLive();
           source('live-message', packet.message);
           const auto = packet.autoCalibration;
           const busy = auto.phase === 'collecting' || auto.phase === 'solving';
@@ -523,7 +549,7 @@
         version = -1;
         setText('live-frame', '后台连接中断 · 显示最后收到的帧');
       }
-      setTimeout(poll, 90);
+      setTimeout(poll, document.hidden ? 350 : 90);
     }
     function pollBackground(path, enabled, visible, apply) {
       let latestVersion = -1;
@@ -576,6 +602,10 @@
       (frame, error) => { modelFrame = frame; modelError = error; });
     pollBackground('/api/tracking', () => trackingEnabled, () => currentStage === 'measurement',
       (frame, error) => { trackFrame = frame; trackError = error; });
+  }
+
+  function requestedView() {
+    return neuralStage() || (trackingEnabled && currentStage === 'measurement') ? 'status' : currentStage || 'calibration';
   }
   const stages = { calibration, cloud, inference, measurement };
   const ready = new Set();
