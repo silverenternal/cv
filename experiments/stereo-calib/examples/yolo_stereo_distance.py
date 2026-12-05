@@ -86,7 +86,7 @@ def detect_ultralytics(model, img: np.ndarray, conf: float = 0.4) -> list[tuple]
 
 
 def detect_onnx(net, img: np.ndarray, input_size=(640, 640),
-                conf: float = 0.4, nms: float = 0.5) -> list[tuple]:
+                conf: float = 0.4, nms: float = 0.5, *, category: int | None = None) -> list[tuple]:
     """YOLOv8 ONNX 后端。输出形状 (1, 84, 8400) -> (8400, 84)。"""
     h, w = img.shape[:2]
     scale = min(input_size[0] / w, input_size[1] / h)
@@ -100,10 +100,12 @@ def detect_onnx(net, img: np.ndarray, input_size=(640, 640),
     if output.ndim != 3 or output.shape[:2] != (1, 84):
         raise ValueError("Expected a COCO YOLOv8 detector exported without NMS (shape 1 × 84 × anchors)")
     out = output[0].T
+    if category is not None:
+        out = out[out[:, 4 + category] > conf]
     scores = out[:, 4:]
     cls_ids = np.argmax(scores, axis=1)
-    confs = np.max(scores, axis=1)
-    mask = confs > conf
+    confs = scores[np.arange(len(scores)), cls_ids]
+    mask = confs > conf if category is None else cls_ids == category
     out = out[mask]
     confs = confs[mask]
     cls_ids = cls_ids[mask]

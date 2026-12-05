@@ -4,6 +4,9 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+DETECTOR_CONFIDENCE = .50
+WEAK_CONFIDENCE = .32
+
 
 class YoloDetector:
     def __init__(self, path, names_path, target):
@@ -23,8 +26,8 @@ class YoloDetector:
 
     def detect(self, image):
         detections = [Detection(tuple(map(int, box)), float(score))
-                      for *box, category, score in self.detect_onnx(self.net, image, conf=.5)
-                      if category == self.category and box[2] - box[0] >= 8 and box[3] - box[1] >= 8]
+                      for *box, _, score in self.detect_onnx(self.net, image, conf=WEAK_CONFIDENCE, category=self.category)
+                      if box[2] - box[0] >= 8 and box[3] - box[1] >= 8]
         return sorted(detections, key=lambda d: d.confidence, reverse=True)[:12]
 
 
@@ -94,9 +97,17 @@ class StereoFlow:
         points = cv2.goodFeaturesToTrack(roi, maxCorners=36, qualityLevel=.015, minDistance=5)
         if points is None or len(points) < 10:
             return None
-        points += (x1 + inset, y1 + inset)
+        max_motion = .38 * np.hypot(width, height)
+        # Retain the accepted motion range plus the 21-pixel LK window's
+        # support at pyramid level 2. A shared origin keeps the motion in pixels.
+        margin = int(np.ceil(max_motion)) + 44
+        left = max(0, (x1 - margin) // 4 * 4)
+        top = max(0, (y1 - margin) // 4 * 4)
+        region = np.s_[top:y2 + margin, left:x2 + margin]
+        previous_patch, current_patch = previous[region], current[region]
+        points += (x1 + inset - left, y1 + inset - top)
         params = dict(winSize=(21, 21), maxLevel=2)
-        moved, forward, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None, **params)
+        moved, forward, _ = cv2.calcOpticalFlowPyrLK(previous_patch, current_patch, points, None, **params)
         if moved is None:
             return None
         forward_ok = (forward.ravel() == 1) & np.isfinite(moved.reshape(-1, 2)).all(axis=1)
@@ -104,7 +115,7 @@ class StereoFlow:
         if forward_ok.sum() < required:
             return None
         origins, targets = points[forward_ok], moved[forward_ok]
-        restored, backward, _ = cv2.calcOpticalFlowPyrLK(current, previous, targets, None, **params)
+        restored, backward, _ = cv2.calcOpticalFlowPyrLK(current_patch, previous_patch, targets, None, **params)
         if restored is None:
             return None
         good = (backward.ravel() == 1) & (np.linalg.norm((restored - origins).reshape(-1, 2), axis=1) < 1.)
@@ -124,13 +135,15 @@ class StereoFlow:
         scale = np.linalg.norm(transform[:, 0])
         if not .82 <= scale <= 1.22:
             return None
-        vertices = np.array([[x1, y1], [x1, y2], [x2, y1], [x2, y2]])
+        origin = np.array([left, top])
+        vertices = np.array([[x1, y1], [x1, y2], [x2, y1], [x2, y2]]) - origin
         updated = vertices @ transform[:, :2].T + transform[:, 2]
         # An axis-aligned envelope is constrained by the last observed box to
         # avoid repeatedly enlarging it when a rectangular target rotates.
         centre = updated.mean(axis=0)
-        if np.linalg.norm(centre - vertices.mean(axis=0)) > .38 * np.hypot(width, height):
+        if np.linalg.norm(centre - vertices.mean(axis=0)) > max_motion:
             return None
+        centre += origin
         lo = centre - scale * np.array([width, height]) / 2
         hi = centre + scale * np.array([width, height]) / 2
         if (lo < 1).any() or (hi > np.array(current.shape[::-1]) - 1).any():
@@ -175,6 +188,7 @@ class StereoTrack:
     def reset(self):
         self.id = self.last_seen = self.previous = None
         self.disparity = None
+        self.strong_seen = self.strong_disparity = None
         self.appearance = None
         self.anchor = None
 
@@ -223,6 +237,21 @@ class StereoTrack:
         if not all(observations):
             return None, "lost" if self.id is not None else "waiting_target"
         candidates = self.candidates(observations, rig, rectification)
+        strong = [[item.confidence >= DETECTOR_CONFIDENCE for item in eye] for eye in observations]
+        has_strong = [any(eye) for eye in strong]
+        weak = not all(has_strong)
+        if weak:
+            # Let a strong other eye corroborate a brief weak response from an
+            # existing target. Only strong two-eye detections renew the anchor.
+            if (not detector_frame or not any(has_strong) or self.strong_seen is None
+                    or now - self.strong_seen > 1.0 or self.anchor is None or images is None):
+                return None, "lost" if self.id is not None else "waiting_target"
+            candidates = [item for item in candidates if (
+                max(observations[0][item[1]].confidence, observations[1][item[2]].confidence) >= .60
+                and min(observations[0][item[1]].confidence, observations[1][item[2]].confidence) >= WEAK_CONFIDENCE
+                and abs(item[3] - self.strong_disparity) <= max(3., .15 * self.strong_disparity))]
+        else:
+            candidates = [item for item in candidates if strong[0][item[1]] and strong[1][item[2]]]
         if not detector_frame and self.disparity is not None:
             limit = max(3., .22 * self.disparity)
             candidates = [item for item in candidates if abs(item[3] - self.disparity) <= limit]
@@ -236,6 +265,8 @@ class StereoTrack:
                 texture = texture_similarity(left[i], right[j])
                 if texture is not None and texture < .12:
                     continue
+                if weak and (texture is None or texture < .50):
+                    continue
                 scores[i, j] = texture
                 verified.append((score + .55 * (texture or 0.), i, j, disparity))
             if not verified:
@@ -247,10 +278,13 @@ class StereoTrack:
             for score, i, j, disparity in candidates:
                 overlaps = [box_iou(old, eye[index].box)
                             for old, eye, index in zip(self.previous, observations, (i, j))]
-                if min(overlaps) >= .18:
+                if min(overlaps) >= (.45 if weak else .18):
                     if self.anchor is not None and textures is not None:
                         similarity = [texture_similarity(old, eye[index])
                                       for old, eye, index in zip(self.anchor, textures, (i, j))]
+                        if weak and any(value is None or value < .45 for value in similarity):
+                            identity_mismatch = True
+                            continue
                         # Wait for a new track rather than assigning the current ID
                         # to a different object occupying nearly the same boxes.
                         if all(value is not None and value < .16 for value in similarity):
@@ -267,10 +301,12 @@ class StereoTrack:
             return None, "ambiguous"
         _, i, j, self.disparity = candidates[0]
         self.appearance = scores.get((i, j))
-        if textures is not None and detector_frame:
-            new_anchor = (textures[0][i], textures[1][j])
-            if all(texture is not None for texture in new_anchor):
+        if detector_frame and not weak:
+            self.strong_seen = self.strong_disparity = None
+            new_anchor = (textures[0][i], textures[1][j]) if textures is not None else None
+            if new_anchor is not None and all(texture is not None for texture in new_anchor):
                 self.anchor = new_anchor
+                self.strong_seen, self.strong_disparity = now, self.disparity
         self.previous = (observations[0][i].box, observations[1][j].box)
         self.last_seen = now
         if self.id is None:

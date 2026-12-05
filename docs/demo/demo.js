@@ -350,7 +350,7 @@
       const track = d.tracking;
       const [width, height] = track.size;
       setText('track-id', track.id ? `${track.label} · #${track.id}` : track.label);
-      const sourceName = track.source === 'flow' ? '光流跟踪' : 'YOLO 检测';
+      const sourceName = {flow: '光流跟踪', yolo: 'YOLO 检测', yolo_stereo: 'YOLO 双目复核'}[track.source];
       setText('track-frame', `#${d.seq} · ${sourceName} · ${d.timeMs} ms`);
       const states = {tracking: d.accepted ? '测量通过' : d.pendingFusion ? '已追踪 · 等待深度' : '已追踪 · 尺寸未通过',
         waiting_calibration: '等待标定', waiting_target: '寻找目标', unpaired: '配对未通过',

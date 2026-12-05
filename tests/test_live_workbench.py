@@ -127,12 +127,17 @@ class LiveWorkbenchTests(unittest.TestCase):
                                              [320, 320, 320], [160, 160, 160]])
                 output[0, 4 + 66, :2] = [.9, .8]
                 output[0, 4 + 64, 2] = .7
+                output[0, 4 + 66, 2] = .65
                 return output
 
         net = SavedOutput()
         boxes = detect_onnx(net, np.zeros((360, 1280, 3), dtype=np.uint8))
         self.assertEqual(net.shape, (1, 3, 640, 640))
         self.assertEqual([b[:5] for b in boxes], [(320, 20, 960, 340, 66), (320, 20, 960, 340, 64)])
+        image = np.zeros((360, 1280, 3), dtype=np.uint8)
+        self.assertEqual(detect_onnx(net, image, category=66), [boxes[0]])
+        self.assertEqual(detect_onnx(net, image, category=64), [boxes[1]])
+        self.assertEqual(detect_onnx(net, image, category=67), [])
 
     def test_live_las2_budget_uses_cpu_and_keeps_metric_scale(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -86,9 +86,13 @@ def neural_plane(depth_mm, projection, rotation, rig, observation):
         keep = keep & (np.abs(distance) <= max(.002, 3.0 * scatter))
     if scatter > max(.004, mid * .008):
         raise InvalidFrame("模型深度在目标面上的离散过大。")
-    support = np.bincount(quadrant[valid][keep], minlength=4)
+    valid_regions = quadrant[valid]
+    support = np.bincount(valid_regions[keep], minlength=4)
     if np.any(support < np.maximum(3, .4 * expected)):
         raise InvalidFrame("LAS2-S 深度在目标部分区域缺少稳定支持，请移开遮挡物。")
+    region_bias = max(abs(float(np.median(distance[valid_regions == region]))) for region in range(4))
+    if region_bias > max(.003, .004 * mid):
+        raise InvalidFrame("LAS2-S 深度在目标局部偏离平面，请检查反光或遮挡。")
     pose = np.asarray(observation.geometry["rectangle_pose_left_m"])
     stereo_normal = cv2.Rodrigues(pose[:3])[0][:, 2]
     if abs(float(normal @ stereo_normal)) < np.cos(np.deg2rad(15)):

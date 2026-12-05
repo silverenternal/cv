@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -13,7 +14,7 @@ import numpy as np
 from live_pipeline import StereoPipeline, TrackedMeasurement, cv2, encode_preview, load_image
 from measurement import read_json
 from measurement_demo import create_demo
-from stereo_tracking import Detection, StereoTrack
+from stereo_tracking import Detection, StereoFlow, StereoTrack
 
 
 class StereoTrackingTests(unittest.TestCase):
@@ -90,6 +91,57 @@ class StereoTrackingTests(unittest.TestCase):
                          (None, "lost"))
         self.assertEqual(tracker.update(([left], [shifted]), rig, self.transforms, .2), ((0, 0), "tracking"))
         self.assertEqual(tracker.id, 1)
+
+    def test_optical_flow_uses_a_local_pyramid_and_preserves_image_coordinates(self):
+        image = np.zeros((360, 640), np.uint8)
+        rng = np.random.default_rng(101)
+        image[142:215, 234:357] = rng.integers(40, 250, size=(73, 123), dtype=np.uint8)
+        moved = cv2.warpAffine(image, np.float32([[1, 0, 8], [0, 1, -5]]), (640, 360))
+        box = np.array([234, 142, 357, 215])
+        with patch.object(cv2, "calcOpticalFlowPyrLK", wraps=cv2.calcOpticalFlowPyrLK) as lk:
+            result = StereoFlow.move_box(image, moved, box)
+        np.testing.assert_allclose(result, box + [8, -5, 8, -5], atol=.2)
+        self.assertEqual(lk.call_count, 2)
+        for call in lk.call_args_list:
+            self.assertLess(call.args[0].size, .55 * image.size)
+
+    def test_one_weak_yolo_box_can_reach_geometry_only_with_a_recent_stereo_match(self):
+        spec = self.specs[0]
+        sides = ("left", "right")
+        eyes = [load_image(self.fixture / spec[side]["image"]) for side in sides]
+        boxes = [self.prediction(spec, side) for side in sides]
+        for image, detection in zip(eyes, boxes):
+            x1, y1, x2, y2 = detection.box
+            for x in np.linspace(x1 + .23 * (x2 - x1), x2 - .23 * (x2 - x1), 7):
+                cv2.line(image, (round(x), round(y1 + .32 * (y2 - y1))),
+                         (round(x), round(y2 - .32 * (y2 - y1))), (90, 90, 90), 5)
+        low = Detection(boxes[1].box, .41)
+        left_low = Detection(boxes[0].box, .41)
+        detector_outputs = iter([[boxes[0]], [low], [boxes[0]], [boxes[1]],
+                                 [boxes[0]], [low], [left_low], [low], [boxes[0]], [low]])
+
+        class SavedDetector:
+            def detect(self, _image):
+                return next(detector_outputs)
+
+        measurement = TrackedMeasurement(self.root / "unused.onnx", "keyboard", detect_every=1, neural=True)
+        measurement.detector = SavedDetector()
+
+        def submit(sequence, timestamp):
+            frame, _ = measurement(sequence, str(sequence), 1, 0, timestamp, eyes,
+                                   self.pipeline.rig, self.transforms)
+            return frame
+
+        self.assertIsNone(submit(1, 0.)["_fusion"])
+        initial = submit(2, .1)
+        checked = submit(3, .3)
+        self.assertIsNotNone(initial["_fusion"])
+        self.assertIsNotNone(checked["_fusion"])
+        self.assertEqual(checked["measurement"]["tracking"]["source"], "yolo_stereo")
+        self.assertEqual(checked["measurement"]["tracking"]["boxes"][1][0]["confidence"], .41)
+        self.assertEqual(checked["measurement"]["tracking"]["verifiedSince"], 2)
+        self.assertIsNone(submit(4, .5)["_fusion"])
+        self.assertIsNone(submit(5, 1.15)["_fusion"])
 
     def test_texture_resolves_same_row_distractor_and_rejects_wrong_pair(self):
         tracker = StereoTrack()

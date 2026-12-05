@@ -373,7 +373,12 @@ class Workbench:
         sequence, frame_id, revision, epoch, _, eyes, rig, _, calibration = args
         observation = frame.pop("_fusion", None)
         track = frame["measurement"]["tracking"]
-        if self.model is None or rig is None:
+        if self.model is None:
+            return
+        if rig is None:
+            if self.latest_tracked_depth is not None:
+                self.latest_tracked_depth = None
+                self.model.invalidate(clear=True)
             return
         previous_observation = self.latest_tracked_depth[-1][-1] if self.latest_tracked_depth else None
         job = (sequence, frame_id, revision, calibration, eyes,
@@ -384,6 +389,14 @@ class Workbench:
         elif previous_observation is not None:
             self.model.invalidate(clear=True)
         self.latest_tracked_depth = job
+
+    def can_retry_depth(self, scope):
+        with self.lock:
+            if self.paused or self.stop.is_set() or self.latest_tracked_depth is None:
+                return False
+            _, _, revision, _, _, fusion = self.latest_tracked_depth
+            epoch, target_id, verified_since, _, observation = fusion
+            return observation is not None and scope == (revision, epoch, verified_since, target_id)
 
     def predict_depth(self, sequence, frame_id, revision, calibration, eyes, fusion=None, preview=True):
         start = perf_counter()
@@ -408,7 +421,7 @@ class Workbench:
             options = dict(on_depth=on_depth, include_depth_view=preview, include_cloud=preview, target=target)
         depth, cloud, mesh = self.pipeline.depth_and_cloud(
             None, sequence, neural_input=(eyes, calibration, revision), **options)
-        if cropped and not fused["accepted"]:
+        if cropped and not fused["accepted"] and self.can_retry_depth(scope):
             options["target"] = None
             depth, cloud, mesh = self.pipeline.depth_and_cloud(
                 None, sequence, neural_input=(eyes, calibration, revision), **options)

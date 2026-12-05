@@ -92,6 +92,19 @@ class NeuralMeasurementTests(unittest.TestCase):
         self.assertFalse(result["accepted"])
         self.assertIn("部分区域", result["reason"])
 
+    def test_local_depth_bias_is_rejected_despite_high_global_coverage(self):
+        p1, rig = self.pipeline.p1, self.pipeline.rig
+        outline = rectify_outline(self.observation.left, rig.left, self.rotation, p1).astype(np.float32)
+        transform = cv2.getPerspectiveTransform(outline, np.float32([[0, 0], [1, 0], [1, 1], [0, 1]]))
+        depth = self.depth(p1)
+        v, u = np.indices(depth.shape, dtype=np.float32)
+        uv = cv2.perspectiveTransform(np.stack((u, v), axis=-1).reshape(1, -1, 2), transform)[0]
+        biased = (uv[:, 0] < .35) & (uv[:, 1] < .5)
+        depth.ravel()[biased] += 8.
+        result = self.evaluate(NeuralMeasurement(), depth)
+        self.assertFalse(result["accepted"])
+        self.assertIn("局部偏离平面", result["reason"])
+
     def test_shared_window_preserves_millimetres_and_uses_fewer_padded_pixels(self):
         rig = self.pipeline.rig
         p1, p2 = self.pipeline.p1, self.pipeline.p2
@@ -168,6 +181,7 @@ class NeuralMeasurementTests(unittest.TestCase):
         worker = Workbench(self.source, self.pipeline, None, 5)
         args = (1, "frame", self.pipeline.revision, self.pipeline.data, [])
         fusion = (0, 4, 1, self.pipeline.rig, self.observation)
+        worker.latest_tracked_depth = (*args, fusion)
         z = self.depth(self.pipeline.p1)
         d = -1000 * self.pipeline.p2[0, 3] / z
         image = np.zeros((*z.shape, 3), np.uint8)
@@ -181,6 +195,7 @@ class NeuralMeasurementTests(unittest.TestCase):
             self.assertTrue(frame["fused"]["accepted"])
             self.assertTrue(frame["fused"]["fullFrameRetry"])
             self.assertEqual(frame["fused"]["preciseCount"], 1)
+
             self.assertIsNone(mesh)
             self.assertIsNone(frame["inference"])
             self.assertIsNotNone(model.call_args_list[0].kwargs["target"])
@@ -197,10 +212,32 @@ class NeuralMeasurementTests(unittest.TestCase):
             self.assertEqual(frame["fused"]["preciseCount"], 3)
             self.assertEqual(frame["fused"]["verifiedSince"], 1)
             restarted = (0, 4, 5, self.pipeline.rig, self.observation)
+            worker.latest_tracked_depth = (5, "reacquired", *args[2:], restarted)
             frame, _ = worker.predict_depth(5, "reacquired", *args[2:], restarted, False)
             self.assertEqual(frame["fused"]["trackId"], 4)
             self.assertEqual(frame["fused"]["verifiedSince"], 5)
             self.assertEqual(frame["fused"]["preciseCount"], 1)
+
+    def test_target_lost_during_crop_prevents_full_frame_retry(self):
+        worker = Workbench(self.source, self.pipeline, None, 5)
+        args = (1, "frame", self.pipeline.revision, self.pipeline.data, [])
+        fusion = (0, 4, 1, self.pipeline.rig, self.observation)
+        worker.latest_tracked_depth = (*args, fusion)
+        depth = np.full((128, 192), np.nan, dtype=np.float32)
+        image = np.zeros((*depth.shape, 3), np.uint8)
+
+        def depth_after_loss(*_, target):
+            self.assertIsNotNone(target)
+            with worker.lock:
+                worker.latest_tracked_depth = (*args, (0, 4, None, self.pipeline.rig, None))
+            return image, depth, self.pipeline.p1, self.pipeline.p2, 5., (0, 0, 192, 128)
+
+        with patch.object(self.pipeline, "model_depth", side_effect=depth_after_loss) as model:
+            frame, mesh = worker.predict_depth(*args, fusion, False)
+        model.assert_called_once()
+        self.assertFalse(frame["fused"]["accepted"])
+        self.assertNotIn("fullFrameRetry", frame["fused"])
+        self.assertIsNone(mesh)
 
     def test_workbench_feeds_same_tracked_frame_to_cpu_fusion_and_model_view(self):
         tracked = []

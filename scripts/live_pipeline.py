@@ -17,7 +17,7 @@ from auto_calibration import make_board, solve_board
 from measurement import RejectedFit, fit_views, load_view, measurement_overlay, read_json
 from measurement_geometry import StereoRig, dimension_observation, refine_dimensions
 from neural_measurement import StereoObservation, stereo_window
-from stereo_tracking import StereoFlow, StereoTrack, YoloDetector
+from stereo_tracking import DETECTOR_CONFIDENCE, WEAK_CONFIDENCE, StereoFlow, StereoTrack, YoloDetector
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "stereo-calib"))
@@ -166,13 +166,14 @@ class MeasurementSession:
         self.observations = {}
         self.precise = None
 
-    def measure(self, sequence, frame_id, eyes, rig, specs, target, base, missing_reason, *, draw_roi=True, collect=True):
+    def measure(self, sequence, frame_id, eyes, rig, specs, target, base, missing_reason, *,
+                draw_roi=True, collect=True, min_confidence=.5):
         views, result, reason = None, None, None
         if specs is None or rig is None:
             reason = missing_reason
         else:
             try:
-                views = [load_view(spec, cam, base, target, .5, image=eye)
+                views = [load_view(spec, cam, base, target, min_confidence, image=eye)
                          for spec, cam, eye in zip(specs, (rig.left, rig.right), eyes)]
                 left, right = [v.corners for v in views]
                 result, right = fit_views(rig, views, 2.)
@@ -262,14 +263,18 @@ class TrackedMeasurement:
         if pair is not None:
             chosen = [eye[index] for eye, index in zip(observations, pair)]
             specs = [self.target_roi(d, eye) for d, eye in zip(chosen, eyes)]
+            if any(d.confidence < DETECTOR_CONFIDENCE for d in chosen):
+                detection_source = "yolo_stereo"
         readout, overlay, observation = self.session.measure(
             sequence, frame_id, eyes, rig, specs, self.target, Path(), self.STATES.get(state),
-            draw_roi=False, collect=not self.neural)
+            draw_roi=False, collect=not self.neural,
+            min_confidence=WEAK_CONFIDENCE if detection_source == "yolo_stereo" else DETECTOR_CONFIDENCE)
         if not readout["accepted"]:
             self.verified_since = None
         elif self.verified_since is None or previous_id != self.track.id:
             self.verified_since = sequence
-        if readout["accepted"] and self.flow.detect_every > 1 and all(len(eye) == 1 for eye in observations):
+        if (readout["accepted"] and detection_source != "yolo_stereo" and self.flow.detect_every > 1
+                and all(sum(d.confidence >= DETECTOR_CONFIDENCE for d in eye) == 1 for eye in observations)):
             self.flow.remember(eyes, chosen, timestamp, gray=gray)
         else:
             self.flow.clear()
@@ -277,7 +282,8 @@ class TrackedMeasurement:
             # Previous dimensions remain in the chart while the live result goes blank.
             readout["precise"] = None
         boxes = [[dict(xyxy=d.box, confidence=d.confidence, tracked=pair is not None and pair[side] == index)
-                  for index, d in enumerate(eye)] for side, eye in enumerate(observations)]
+                  for index, d in enumerate(eye) if d.confidence >= DETECTOR_CONFIDENCE
+                  or (pair is not None and pair[side] == index)] for side, eye in enumerate(observations)]
         height, width = eyes[0].shape[:2]
         tracking = dict(size=[width, height], images=[PreviewImage(eye, max_width=960) for eye in np.hsplit(overlay, 2)],
                         boxes=boxes, id=self.track.id, label=self.target, state=state, source=detection_source,

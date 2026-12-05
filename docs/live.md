@@ -78,7 +78,7 @@ bash setup.sh --calib
 .venv-stereo/bin/python scripts/live_server.py --las2 LiteAnyStereo/checkpoints/LAS2_S.pth --las2-width 320 --cpu-threads 4
 ```
 
-**YOLO 追踪和测量。** 默认从 `stereo-calib/models/yolov8n.onnx` 加载 COCO 检测权重，可用 `-Yolo` 或 `--yolo` 指定其他路径。缺少权重时，测量面板会显示文件位置。YOLO 检测帧使用 OpenCV DNN CPU 分别检测两眼。默认类别是 `keyboard`，可用 Windows 的 `-Target` 或 Linux 的 `--target` 选择其他 COCO 类别。测量的物理模型适用于平面刚性矩形边界。从 PT 权重导出时，在单独的 Ultralytics 环境运行下面的命令，再把生成的 ONNX 放到上述位置。采用静态 640 × 640 输入和原始检测头，由应用做 NMS。[YOLOv8n PT 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) · [Ultralytics 导出文档](https://docs.ultralytics.com/modes/export/)
+**YOLO 追踪和测量。** 默认从 `stereo-calib/models/yolov8n.onnx` 加载 COCO 检测权重，可用 `-Yolo` 或 `--yolo` 指定其他路径。缺少权重时，测量面板会显示文件位置。YOLO 检测帧使用 OpenCV DNN CPU 分别检测两眼。默认类别是 `keyboard`，可用 Windows 的 `-Target` 或 Linux 的 `--target` 选择其他 COCO 类别。应用先筛当前目标类别，再对候选做类别确认和 NMS。测量适用于平面刚性矩形边界。从 PT 权重导出时，在单独的 Ultralytics 环境运行下面的命令，再把生成的 ONNX 放到上述位置。采用静态 640 × 640 输入和原始检测头。[YOLOv8n PT 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt) · [Ultralytics 导出文档](https://docs.ultralytics.com/modes/export/)
 
 ```text
 yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=False opset=12 device=cpu
@@ -96,7 +96,9 @@ yolo export model=yolov8n.pt format=onnx imgsz=640 batch=1 dynamic=False nms=Fal
 .\run.ps1 live -UseCamera -Camera 0 -Calib runs/calib/calibration_results.json -Hz 6 -DetectEvery 3
 ```
 
-追踪稳定时，每三对处理图像运行一次 YOLO，其余帧用稀疏光流更新两目目标框。光流做前后向一致性检查，两目仍要通过配对质量检查。框内仍从每对原图重新计算尺寸。多个候选、跟踪失稳或长时间未检测时会提前运行 YOLO，光流帧在界面注明使用上一次检测的置信度。快速移动或遮挡频繁时可试 `-DetectEvery 2`，设成 `1` 则逐对运行 YOLO。Linux 对应参数为 `--detect-every`。[OpenCV 稀疏光流](https://docs.opencv.org/4.10.0/dc/d6b/group__video__track.html)
+追踪稳定时，每三对处理图像运行一次 YOLO，其余帧用目标周围的局部稀疏光流更新两目目标框。光流做前后向一致性检查，两目仍要通过配对质量检查。框内仍从每对原图重新计算尺寸。多个候选、跟踪失稳或长时间未检测时会提前运行 YOLO，光流帧在界面注明使用上一次检测的置信度。快速移动或遮挡频繁时可试 `-DetectEvery 2`，设成 `1` 则逐对运行 YOLO。Linux 对应参数为 `--detect-every`。[OpenCV 稀疏光流](https://docs.opencv.org/4.10.0/dc/d6b/group__video__track.html)
+
+如果一目置信度降到约 32% 至 50%，另一目至少 60%，且过去一秒内两目都确认过同一目标，可复用当帧的检测输出做双目复核。弱候选还需通过双目纹理、历史外观、框重叠和视差检查。两目都低于 50% 时等待强检测。前端标注「YOLO 双目复核」并保留原置信度，弱候选未通过时会停发尺寸。
 
 在 10 对带纹理的合成图上，用模拟 YOLO 框测试。关键帧模式调用检测器 8 次，逐对模式需要 20 次。10 对图均通过尺寸检查。现场可用面板的帧类型和耗时区分模型开销与光流帧开销。
 
